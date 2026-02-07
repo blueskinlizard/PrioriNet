@@ -1,5 +1,8 @@
+import io
+
 import cudf
 import cugraph as cg
+import pandas as pd
 import pyarrow as pa
 from spec import LayoutSpec
 
@@ -11,32 +14,28 @@ class Graph:
 
     def __init__(self, nodes_df, edges_df, spec) -> None:
         self.spec = spec
-        edges_cudf = cudf.from_pandas(edges_df)
-        nodes_cudf = cudf.from_pandas(nodes_df)
 
-        if spec.max_edges and spec.max_edges < len(edges_cudf):
-            edges_cudf, nodes_cudf = self._limit_edges_with_nodes(
-                edges_cudf, nodes_cudf, spec.max_edges
-            )
+        if spec.max_edges and spec.max_edges < len(edges_df):
+            edges_df = edges_df.head(spec.max_edges)
+            needed_ids = pd.concat(
+                [edges_df["source_id"], edges_df["target_id"]]
+            ).unique()
+            nodes_df = nodes_df[nodes_df["node_id"].isin(needed_ids)]
+            print(f"Edge limiting: → {len(edges_df)} edges")
+            print(f"Node filtering: → {len(nodes_df)} nodes")
 
-        self.edges_df = edges_cudf
-        self.nodes_df = nodes_cudf
+        unique_ids = nodes_df["node_id"].unique()
+        id_mapping = pd.Series(range(len(unique_ids)), index=unique_ids)
 
-    def _limit_edges_with_nodes(self, edges_df, nodes_df, max_edges):
-        """
-        Limit edges and filter nodes to only those connected by the limited edges (similar to our d3 rendering logic from the vis_examples).
-        """
-        limited_edges = edges_df.head(max_edges)
-        source_ids = limited_edges["source_id"].unique()
-        target_ids = limited_edges["target_id"].unique()
+        nodes_df = nodes_df.copy()
+        nodes_df["node_id"] = nodes_df["node_id"].map(id_mapping)
 
-        needed_node_ids = cudf.concat([source_ids, target_ids]).unique()
-        filtered_nodes = nodes_df[nodes_df["node_id"].isin(needed_node_ids)]
+        edges_df = edges_df.copy()
+        edges_df["source_id"] = edges_df["source_id"].map(id_mapping)
+        edges_df["target_id"] = edges_df["target_id"].map(id_mapping)
 
-        print(f"Edge limiting: {len(edges_df)} → {len(limited_edges)} edges")
-        print(f"Node filtering: {len(nodes_df)} → {len(filtered_nodes)} nodes")
-
-        return limited_edges, filtered_nodes
+        self.edges_df = cudf.from_pandas(edges_df)
+        self.nodes_df = cudf.from_pandas(nodes_df)
 
     def force_layout(self) -> pa.Table:
         G = cg.Graph()
@@ -44,7 +43,7 @@ class Graph:
             self.edges_df,
             source="source_id",
             destination="target_id",
-            renumber=True,
+            renumber=False,
             vertices=self.nodes_df["node_id"],
         )
 
@@ -57,12 +56,7 @@ class Graph:
 
         layout = layout.rename(columns={"vertex": "node_id"})
         nodes_with_positions = self.nodes_df.merge(layout, on="node_id", how="inner")
-        nodes_with_positions_pd = nodes_with_positions.to_pandas()
-        nodes_with_positions_pd.to_csv(
-            "../benchmark/public/calculated_layout.csv", index=False
-        )
-
-        return layout
+        return nodes_with_positions
 
     def to_arrow(self, layout):
         """Convert layout to Arrow table"""

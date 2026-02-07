@@ -19,188 +19,149 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
   const hasLoadedRef = useRef(false);
 
   useEffect(() => {
-    console.log('Starting to poll for graph-ready.json...');
-    
-    const checkGraphReady = async () => {
-      try {
-        console.log('Checking for graph-ready.json...');
-        const response = await fetch('/graph-ready.json?t=' + Date.now());
-        console.log('Response status:', response.status, response.ok);
-        
-        if (response.ok) {
-          const data = await response.json();
-          console.log('Got data:', data);
-          
-          if (data.status === 'ready' && !hasLoadedRef.current) {
-            console.log('Graph is ready! Loading CSV...');
-            hasLoadedRef.current = true;
+      console.log('Connecting to WebSocket...');
+      
+      const ws = new WebSocket('ws://localhost:8765/ws');
+      let receivedMetadata = false;
+      let layoutBuffer = null;
+      let edgesBuffer = null;
+      
+      ws.binaryType = 'arraybuffer';
+      
+      ws.onopen = () => {
+        console.log('WebSocket connected');
+      };
+      
+      ws.onmessage = async (event) => {
+        if (typeof event.data === 'string') {
+          const metadata = JSON.parse(event.data);
+          console.log('Received metadata:', metadata);
+          receivedMetadata = true;
+          timingsRef.current.backend_layout_time = metadata.backend_layout_time;
+        } else {
+          if (!layoutBuffer) {
+            layoutBuffer = event.data;
+            console.log('Received layout buffer:', layoutBuffer.byteLength, 'bytes');
+          } else if (!edgesBuffer) {
+            edgesBuffer = event.data;
+            console.log('Received edges buffer:', edgesBuffer.byteLength, 'bytes');
             
-            timingsRef.current.backend_layout_time = data.backend_layout_time;
-            
-            loadAndProcessData();
-            return true;
+            processArrowData(layoutBuffer, edgesBuffer);
           }
         }
-      } catch (e) {
-        console.log('Error fetching graph-ready.json:', e.message);
-      }
-      return false;
-    };
-
-    const interval = setInterval(async () => {
-      const ready = await checkGraphReady();
-      if (ready) {
-        console.log('Clearing interval');
-        clearInterval(interval);
-      }
-    }, 100);
-
-    return () => {
-      console.log('Cleaning up interval');
-      clearInterval(interval);
-    };
-  }, []);
-
-  const loadAndProcessData = async () => {
-    console.log('Starting loadAndProcessData...');
-    
-    // Benchmark 1: Edge Loading & Parsing
-    const startEdgeParse = Date.now();
-
-    const edgesList = [];
-    const neededNodeIds = new Set();
-    const nodeMap = new Map();
+      };
       
-    await new Promise((resolve) => {
-      Papa.parse('/dataset_2/dataset_edges.csv', {
-        download: true,
-        header: true,
-        dynamicTyping: true,
-        step: (row) => {
-          if (edgesList.length >= edgeLimit) return;
-          
-          const row_data = row.data;
-          const sourceId = String(row_data.source_id);
-          const targetId = String(row_data.target_id);
+      ws.onerror = (error) => {
+        console.error('WebSocket error:', error);
+      };
+      
+      ws.onclose = () => {
+        console.log('WebSocket closed');
+      };
+      
+      return () => {
+        ws.close();
+      };
+    }, []);
+    const processArrowData = (layoutBuffer, edgesBuffer) => {
+      console.log('Processing Arrow data...');
+      
+      // Benchmark 1: Parse Arrow buffers
+      const startParse = Date.now();
+      const layoutTable = window.Arrow.tableFromIPC(new Uint8Array(layoutBuffer));
+      const edgesTable = window.Arrow.tableFromIPC(new Uint8Array(edgesBuffer));
+      timingsRef.current.arrow_parsing = Date.now() - startParse;
+      console.log(`Arrow Parsing: ${timingsRef.current.arrow_parsing}ms`);
+      
+      // Benchmark 2: Convert to JS objects
+      const startConversion = Date.now();
+      
+      const nodeMap = new Map();
+      const neededNodeIds = new Set();
+      
+      const edgeLimit = 49000;
+      const edgesList = [];
+      for (let i = 0; i < Math.min(edgesTable.numRows, edgeLimit); i++) {
+          const sourceId = String(edgesTable.getChild('source_id').get(i));
+          const targetId = String(edgesTable.getChild('target_id').get(i));
           
           edgesList.push({
-            source: sourceId,
-            target: targetId,
-            influence: row_data.influence,
-            derivative: row_data.derivative,
-            category: row_data.category
+              source: sourceId,
+              target: targetId,
+              influence: edgesTable.getChild('influence').get(i),
+              derivative: edgesTable.getChild('derivative').get(i),
+              category: edgesTable.getChild('category').get(i)
           });
           
           neededNodeIds.add(sourceId);
           neededNodeIds.add(targetId);
-        },
-        complete: () => {
-          resolve();
-        }
-      });
-    });
-    
-    timingsRef.current.edge_parsing = Date.now() - startEdgeParse;
-    console.log(`Edge Parsing: ${timingsRef.current.edge_parsing}ms`);
-
-    // Benchmark 2: Node Loading & Parsing
-    const startNodeParse = Date.now();
-
-    await new Promise((resolve) => {
-      Papa.parse('/calculated_layout.csv', {
-        download: true,
-        header: true,
-        dynamicTyping: true,
-        step: (row, parser) => {
-          const row_data = row.data;
-          const nodeId = String(row_data.node_id);
+      }
+      
+      for (let i = 0; i < layoutTable.numRows; i++) {
+          const nodeId = String(layoutTable.getChild('node_id').get(i));
           
           if (neededNodeIds.has(nodeId)) {
-            const nodeMass = row_data.mass || 17;
-            const nodeSize = Math.max(5, nodeMass / 2);
-            
-            nodeMap.set(nodeId, {
-              id: nodeId,
-              label: `node_${row_data.node_id}`,
-              mass: nodeMass,
-              size: nodeSize,
-              tagged: row_data.tagged,
-              reactive: row_data.reactive,
-              max_speed: row_data.max_speed,
-              x: row_data.x,
-              y: row_data.y
-            });
+              const nodeMass = layoutTable.getChild('mass')?.get(i) || 17;
+              const nodeSize = Math.max(5, nodeMass / 2);
+              
+              nodeMap.set(nodeId, {
+                  id: nodeId,
+                  label: `node_${nodeId}`,
+                  mass: nodeMass,
+                  size: nodeSize,
+                  tagged: layoutTable.getChild('tagged')?.get(i),
+                  reactive: layoutTable.getChild('reactive')?.get(i),
+                  max_speed: layoutTable.getChild('max_speed')?.get(i),
+                  x: layoutTable.getChild('x').get(i),
+                  y: layoutTable.getChild('y').get(i)
+              });
           }
-          
-          if (nodeMap.size === neededNodeIds.size) {
-            console.log(`Aborting after finding all ${nodeMap.size} nodes`);
-            parser.abort();
-          }
-        },
-        complete: () => {
-          resolve();
-        }
+      }
+      
+      const nodes = Array.from(nodeMap.values());
+      timingsRef.current.data_conversion = Date.now() - startConversion;
+      console.log(`Data Conversion: ${timingsRef.current.data_conversion}ms`);
+      
+      // Benchmark 3: Edge Preparation
+      const startEdgePrep = Date.now();
+      
+      const filteredEdges = edgesList.filter(edge => 
+          nodeMap.has(edge.source) && nodeMap.has(edge.target)
+      );
+      
+      const edges = filteredEdges.map((edge) => {
+          const source = nodeMap.get(edge.source);
+          const target = nodeMap.get(edge.target);
+          const influence = edge.influence;
+          const width = 1 + (Math.min(Math.abs(influence), 8) / 8) * 3;
+          const opacity = 0.4 + (Math.min(Math.abs(influence), 8) / 8) * 0.5;
+
+          return {
+              sourcePos: [source.x, source.y, 0],
+              targetPos: [target.x, target.y, 0],
+              color: [...(categoryColors[edge.category] || [156, 163, 175]), opacity * 255],
+              width
+          };
       });
-    });
-
-    const nodes = Array.from(nodeMap.values());
-    
-    timingsRef.current.node_parsing = Date.now() - startNodeParse;
-    console.log(`Node Parsing: ${timingsRef.current.node_parsing}ms`);
       
-    // Benchmark 3: Data Transformation
-    const startTransform = Date.now();
-    
-    const filteredEdges = edgesList.filter(edge => nodeMap.has(edge.source) && nodeMap.has(edge.target));
+      timingsRef.current.edge_preparation = Date.now() - startEdgePrep;
+      console.log(`Edge Preparation: ${timingsRef.current.edge_preparation}ms`);
       
-    const edgesWithNodes = filteredEdges.map(edge => ({
-      source: nodeMap.get(edge.source),
-      target: nodeMap.get(edge.target),
-      influence: edge.influence,
-      category: edge.category,
-      derivative: edge.derivative
-    }));
-    
-    timingsRef.current.data_transformation = Date.now() - startTransform;
-    console.log(`Data Transformation: ${timingsRef.current.data_transformation}ms`);
-
-    // Benchmark 4: Edge Preparation
-    const startEdgePrep = Date.now();
-    
-    const edges = edgesWithNodes.map((edge) => {
-      const source = edge.source;
-      const target = edge.target;
-      const influence = edge.influence;
-      const width = 1 + (Math.min(Math.abs(influence), 8) / 8) * 3;
-      const opacity = 0.4 + (Math.min(Math.abs(influence), 8) / 8) * 0.5;
-
-      return {
-        sourcePos: [source.x, source.y, 0],
-        targetPos: [target.x, target.y, 0],
-        color: [...(categoryColors[edge.category] || [156, 163, 175]), opacity * 255],
-        width
-      };
-    });
-    
-    timingsRef.current.edge_preparation = Date.now() - startEdgePrep;
-    console.log(`Edge Preparation: ${timingsRef.current.edge_preparation}ms`);
-    
-    setGraphData({nodes, edges});
-    setLoading(false);
-    timingsRef.current.total_time = 
-      timingsRef.current.backend_layout_time +
-      timingsRef.current.edge_parsing +
-      timingsRef.current.node_parsing +
-      timingsRef.current.data_transformation +
-      timingsRef.current.edge_preparation;
-    console.log(`Frontend Total Time (signal to render): ${timingsRef.current.total_time}ms`); // Total time from signal received to render complete
-    
-    setBenchmarks({
-      ...timingsRef.current,
-      node_count: nodes.length,
-      edge_count: edges.length
-    });
-
+      setGraphData({nodes, edges});
+      setLoading(false);
+      
+      timingsRef.current.total_time = 
+          timingsRef.current.backend_layout_time +
+          timingsRef.current.arrow_parsing +
+          timingsRef.current.data_conversion +
+          timingsRef.current.edge_preparation;
+      console.log(`Total Time: ${timingsRef.current.total_time}ms`);
+      
+      setBenchmarks({
+          ...timingsRef.current,
+          node_count: nodes.length,
+          edge_count: edges.length
+      });
   };
 
   const layers = [ 
@@ -257,9 +218,8 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
           <div>cuGraph Layout: {benchmarks.backend_layout_time?.toFixed(2)}ms</div>
           <hr style={{ margin: '10px 0' }} />
           <div><strong>Frontend:</strong></div>
-          <div>Edge Parsing: {benchmarks.edge_parsing}ms</div>
-          <div>Node Parsing: {benchmarks.node_parsing}ms</div>
-          <div>Data Transform: {benchmarks.data_transformation}ms</div>
+          <div>Arrow Parsing: {benchmarks.arrow_parsing}ms</div>
+          <div>Data Conversion: {benchmarks.data_conversion}ms</div>
           <div>Edge Prep: {benchmarks.edge_preparation}ms</div>
           <hr style={{ margin: '10px 0' }} />
           <div><strong>Total (layout start->render): {benchmarks.total_time}ms</strong></div>
