@@ -17,11 +17,13 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
   
   const timingsRef = useRef({});
   const hasLoadedRef = useRef(false);
+  const wsRef = useRef(null);
 
   useEffect(() => {
       console.log('Connecting to WebSocket...');
       
       const ws = new WebSocket('ws://localhost:8765/ws');
+      wsRef.current = ws;
       let receivedMetadata = false;
       let layoutBuffer = null;
       let edgesBuffer = null;
@@ -63,6 +65,7 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
         ws.close();
       };
     }, []);
+    
     const processArrowData = (layoutBuffer, edgesBuffer) => {
       console.log('Processing Arrow data...');
       
@@ -162,11 +165,27 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
           timingsRef.current.edge_preparation;
       console.log(`Total Time: ${timingsRef.current.total_time}ms`);
       
-      setBenchmarks({
+      const benchmarkData = {
           ...timingsRef.current,
           node_count: nodes.length,
           edge_count: edges.length
-      });
+      };
+      
+      setBenchmarks(benchmarkData);
+      
+      // Send timing data back to Python backend
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({
+              type: 'frontend_timings',
+              arrow_parsing: timingsRef.current.arrow_parsing,
+              data_conversion: timingsRef.current.data_conversion,
+              edge_preparation: timingsRef.current.edge_preparation,
+              total_time: timingsRef.current.total_time,
+              node_count: nodes.length,
+              edge_count: edges.length
+          }));
+          console.log('Sent timing data to backend');
+      }
   };
 
   const layers = [ 

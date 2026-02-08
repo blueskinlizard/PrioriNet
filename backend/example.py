@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import time
+import webbrowser
 
 import pandas as pd
 import pyarrow as pa
@@ -33,6 +34,29 @@ async def websocket_handler(request):
     await ws.send_bytes(data["edges_bytes"])
 
     print(f"Streamed {len(data['layout_bytes'])} + {len(data['edges_bytes'])} bytes")
+
+    async for msg in ws:
+        if msg.type == web.WSMsgType.TEXT:
+            frontend_data = json.loads(msg.data)
+            if frontend_data.get("type") == "frontend_timings":
+                print("\n--- Frontend Benchmarks ---")
+                print(f"Arrow Parsing: {frontend_data['arrow_parsing']}ms")
+                print(f"Data Conversion: {frontend_data['data_conversion']}ms")
+                print(f"Edge Preparation: {frontend_data['edge_preparation']}ms")
+                print(
+                    f"Frontend Total: {frontend_data['arrow_parsing'] + frontend_data['data_conversion'] + frontend_data['edge_preparation']}ms"
+                )
+                print(
+                    f"\n=== TOTAL END-TO-END TIME: {frontend_data['total_time']}ms ===\n"
+                )
+
+                # Signal that we're done
+                request.app["frontend_complete"] = True
+                break
+        elif msg.type == web.WSMsgType.ERROR:
+            print(f"WebSocket error: {ws.exception()}")
+            break
+
     await ws.close()
     return ws
 
@@ -41,10 +65,19 @@ async def start_websocket_server(app, port=8765):
     app.router.add_get("/ws", websocket_handler)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "localhost", port)
+    site = web.TCPSite(runner, "localhost", port, reuse_address=True)
     await site.start()
     print(f"WebSocket server started on ws://localhost:{port}/ws")
     return runner
+
+
+def cleanup_processes():
+    """Kill any lingering Vite processes"""
+    try:
+        subprocess.run(["pkill", "-f", "vite"], check=False, capture_output=True)
+        subprocess.run(["pkill", "-f", "npm run dev"], check=False, capture_output=True)
+    except:
+        pass
 
 
 def main():
@@ -59,7 +92,15 @@ def main():
         metavar="STR",
         help="JSON for layout calculation spec",
     )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without opening browser (for benchmarking)",
+    )
     args = parser.parse_args()
+
+    cleanup_processes()  # Clean up any previous processes (ran into prior issues w/ port confliction)
+    time.sleep(1)
 
     print("Starting Vite dev server...")
     vite_process = subprocess.Popen(
@@ -122,23 +163,72 @@ def main():
             "layout_bytes": layout_bytes,
             "edges_bytes": edges_bytes,
         }
+        app["frontend_complete"] = False
 
         runner = await start_websocket_server(app)
 
+        if not args.headless:
+            print("Open browser to: http://localhost:5173")
+            await asyncio.sleep(2)
+            try:
+                webbrowser.open("http://localhost:5173")
+            except:
+                pass
+
         try:
-            while True:
-                await asyncio.sleep(1)
+            timeout = 60 if not args.headless else 10
+            start = time.time()
+
+            while not app.get("frontend_complete", False):
+                elapsed = time.time() - start
+                if elapsed > timeout:
+                    if not args.headless:
+                        print(f"\nTimeout waiting for frontend ({timeout}s)")
+                        print("Did you open http://localhost:5173 in your browser?")
+                    break
+
+                if not args.headless and int(elapsed) % 5 == 0 and elapsed > 0:
+                    print(f"Waiting for frontend connection... ({int(elapsed)}s)")
+
+                await asyncio.sleep(0.1)
+
+            await asyncio.sleep(0.5)
+
+            if app.get("frontend_complete", False):
+                print("Frontend processing complete, shutting down...")
+            else:
+                print("Shutting down (no frontend connection)...")
+
+            await runner.cleanup()
+            vite_process.terminate()
+            try:
+                vite_process.wait(timeout=2)
+            except:
+                vite_process.kill()
+
         except KeyboardInterrupt:
             print("\nShutting down...")
             await runner.cleanup()
             vite_process.terminate()
+            try:
+                vite_process.wait(timeout=2)
+            except:
+                vite_process.kill()
+        finally:
+            cleanup_processes()
 
     try:
         asyncio.run(run_server())
     except KeyboardInterrupt:
         vite_process.terminate()
+        try:
+            vite_process.wait(timeout=2)
+        except:
+            vite_process.kill()
+        cleanup_processes()
         print("Cleanup complete")
 
 
 if __name__ == "__main__":
     main()
+
