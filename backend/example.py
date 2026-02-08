@@ -61,6 +61,8 @@ def main():
         help="JSON for layout calculation spec",
     )
     args = parser.parse_args()
+
+    # Start frontend dev server
     print("Starting Vite dev server...")
     vite_process = subprocess.Popen(
         ["npm", "run", "dev"],
@@ -70,27 +72,46 @@ def main():
     )
     time.sleep(3)
     print("Vite server running")
-    print("Loading data and calculating layout...")
+
+    # ---------------- LOAD DATA ----------------
+    print("Loading data...")
     nodes = pd.read_csv(args.node_path)
     edges = pd.read_csv(args.edge_path)
     layout_spec_options = json.loads(args.layout_spec)
     graph_spec = LayoutSpec(**layout_spec_options)
 
-    start_filter = time.time()
+    start_cpu_gpu = time.time()
     graph = Graph(nodes, edges, graph_spec)
-    filter_time = (time.time() - start_filter) * 1000
-    print(f"Data Filtering: {filter_time:.2f}ms")
-    start_layout = time.time()
-    layout_cudf = graph.force_layout()
-    layout_time = (time.time() - start_layout) * 1000
-    print(f"cuGraph Layout Only: {layout_time:.2f}ms")
-    print(f"Total (filter + layout): {filter_time + layout_time:.2f}ms")
+    cpu_to_gpu_time = (time.time() - start_cpu_gpu) * 1000
+    print(f"CPU preprocessing + pandas→cudf: {cpu_to_gpu_time:.2f}ms")
 
+    start_graph_build = time.time()
+    G = graph.build_cugraph()
+    graph_build_time = (time.time() - start_graph_build) * 1000
+    print(f"cuGraph Graph Build (CSR creation): {graph_build_time:.2f}ms")
+
+    print("Running GPU warmup...")
+    _ = graph.run_forceatlas2(G)
+
+    start_layout = time.time()
+    layout_cudf = graph.run_forceatlas2(G)
+    layout_time = (time.time() - start_layout) * 1000
+    print(f"ForceAtlas2 iterations ONLY: {layout_time:.2f}ms")
+
+    start_conversion = time.time()
     layout_data = graph.to_arrow(layout_cudf)
     edges_arrow = graph.edges_df.to_arrow()
-    layout_time = (time.time() - start_layout) * 1000
+    conversion_time = (time.time() - start_conversion) * 1000
+    print(f"GPU → CPU Arrow conversion: {conversion_time:.2f}ms")
 
-    print(f"cuGraph Layout Computation: {layout_time:.2f}ms")
+    total_backend = cpu_to_gpu_time + graph_build_time + layout_time + conversion_time
+
+    print(f"CPU → GPU transfer: {cpu_to_gpu_time:.2f}ms")
+    print(f"Graph construction: {graph_build_time:.2f}ms")
+    print(f"ForceAtlas2 compute: {layout_time:.2f}ms")
+    print(f"GPU → CPU transfer: {conversion_time:.2f}ms")
+    print(f"TOTAL backend time: {total_backend:.2f}ms")
+
     layout_sink = io.BytesIO()
     with pa.ipc.new_stream(layout_sink, layout_data.schema) as writer:
         writer.write_table(layout_data)
@@ -104,7 +125,7 @@ def main():
     async def run_server():
         app = web.Application()
         app["arrow_data"] = {
-            "layout_time": layout_time,
+            "layout_time": total_backend,
             "node_count": len(layout_data),
             "edge_count": len(edges_arrow),
             "layout_bytes": layout_bytes,
@@ -112,6 +133,7 @@ def main():
         }
 
         runner = await start_websocket_server(app)
+
         try:
             while True:
                 await asyncio.sleep(1)

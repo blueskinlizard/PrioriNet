@@ -37,7 +37,7 @@ class Graph:
         self.edges_df = cudf.from_pandas(edges_df)
         self.nodes_df = cudf.from_pandas(nodes_df)
 
-    def force_layout(self) -> pa.Table:
+    def build_cugraph(self):
         G = cg.Graph()
         G.from_cudf_edgelist(
             self.edges_df,
@@ -46,14 +46,15 @@ class Graph:
             renumber=False,
             vertices=self.nodes_df["node_id"],
         )
+        return G
 
+    def run_forceatlas2(self, G):
         layout = cg.force_atlas2(
             G,
             max_iter=self.spec.max_iter,
             scaling_ratio=self.spec.scaling_ratio,
             gravity=self.spec.gravity,
         )
-
         layout = layout.rename(columns={"vertex": "node_id"})
         nodes_with_positions = self.nodes_df.merge(layout, on="node_id", how="inner")
         return nodes_with_positions
