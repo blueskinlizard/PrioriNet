@@ -75,10 +75,15 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
       
       // Benchmark 2: Convert to JS objects
       const startConversion = Date.now();
-      
+
       const nodeMap = new Map();
       const neededNodeIds = new Set();
-      
+
+      // Check which columns exist
+      const hasCategory = edgesTable.schema.fields.some(f => f.name === 'category');
+      const hasInfluence = edgesTable.schema.fields.some(f => f.name === 'influence');
+      const hasDerivative = edgesTable.schema.fields.some(f => f.name === 'derivative');
+
       const edgeLimit = 49000;
       const edgesList = [];
       for (let i = 0; i < Math.min(edgesTable.numRows, edgeLimit); i++) {
@@ -88,15 +93,15 @@ const DeckGLBenchmark = ({edgeLimit = 49000 }) => {
           edgesList.push({
               source: sourceId,
               target: targetId,
-              influence: edgesTable.getChild('influence').get(i),
-              derivative: edgesTable.getChild('derivative').get(i),
-              category: edgesTable.getChild('category').get(i)
+              influence: hasInfluence ? edgesTable.getChild('influence').get(i) : 1,
+              derivative: hasDerivative ? edgesTable.getChild('derivative').get(i) : 0,
+              category: hasCategory ? edgesTable.getChild('category').get(i) : 'black'
           });
           
           neededNodeIds.add(sourceId);
           neededNodeIds.add(targetId);
       }
-      
+
       for (let i = 0; i < layoutTable.numRows; i++) {
           const nodeId = String(layoutTable.getChild('node_id').get(i));
           

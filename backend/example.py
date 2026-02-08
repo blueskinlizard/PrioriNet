@@ -15,8 +15,8 @@ from spec import LayoutSpec
 async def websocket_handler(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
-
     print("Frontend connected via WebSocket")
+
     while "arrow_data" not in request.app:
         await asyncio.sleep(0.1)
 
@@ -33,7 +33,6 @@ async def websocket_handler(request):
     await ws.send_bytes(data["edges_bytes"])
 
     print(f"Streamed {len(data['layout_bytes'])} + {len(data['edges_bytes'])} bytes")
-
     await ws.close()
     return ws
 
@@ -62,7 +61,6 @@ def main():
     )
     args = parser.parse_args()
 
-    # Start frontend dev server
     print("Starting Vite dev server...")
     vite_process = subprocess.Popen(
         ["npm", "run", "dev"],
@@ -73,7 +71,6 @@ def main():
     time.sleep(3)
     print("Vite server running")
 
-    # ---------------- LOAD DATA ----------------
     print("Loading data...")
     nodes = pd.read_csv(args.node_path)
     edges = pd.read_csv(args.edge_path)
@@ -85,18 +82,13 @@ def main():
     cpu_to_gpu_time = (time.time() - start_cpu_gpu) * 1000
     print(f"CPU preprocessing + pandas→cudf: {cpu_to_gpu_time:.2f}ms")
 
-    start_graph_build = time.time()
-    G = graph.build_cugraph()
-    graph_build_time = (time.time() - start_graph_build) * 1000
-    print(f"cuGraph Graph Build (CSR creation): {graph_build_time:.2f}ms")
-
     print("Running GPU warmup...")
-    _ = graph.run_forceatlas2(G)
+    _ = graph.force_layout()
 
     start_layout = time.time()
-    layout_cudf = graph.run_forceatlas2(G)
+    layout_cudf = graph.force_layout()
     layout_time = (time.time() - start_layout) * 1000
-    print(f"ForceAtlas2 iterations ONLY: {layout_time:.2f}ms")
+    print(f"ForceAtlas2 computation: {layout_time:.2f}ms")
 
     start_conversion = time.time()
     layout_data = graph.to_arrow(layout_cudf)
@@ -104,10 +96,9 @@ def main():
     conversion_time = (time.time() - start_conversion) * 1000
     print(f"GPU → CPU Arrow conversion: {conversion_time:.2f}ms")
 
-    total_backend = cpu_to_gpu_time + graph_build_time + layout_time + conversion_time
+    total_backend = cpu_to_gpu_time + layout_time + conversion_time
 
     print(f"CPU → GPU transfer: {cpu_to_gpu_time:.2f}ms")
-    print(f"Graph construction: {graph_build_time:.2f}ms")
     print(f"ForceAtlas2 compute: {layout_time:.2f}ms")
     print(f"GPU → CPU transfer: {conversion_time:.2f}ms")
     print(f"TOTAL backend time: {total_backend:.2f}ms")

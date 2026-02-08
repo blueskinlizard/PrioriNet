@@ -9,12 +9,11 @@ from spec import LayoutSpec
 
 class Graph:
     """
-    Stores node/edge graph data with support for edge limiting
+    Stores node/edge graph data
     """
 
     def __init__(self, nodes_df, edges_df, spec) -> None:
         self.spec = spec
-
         if spec.max_edges and spec.max_edges < len(edges_df):
             edges_df = edges_df.head(spec.max_edges)
             needed_ids = pd.concat(
@@ -23,21 +22,17 @@ class Graph:
             nodes_df = nodes_df[nodes_df["node_id"].isin(needed_ids)]
             print(f"Edge limiting: → {len(edges_df)} edges")
             print(f"Node filtering: → {len(nodes_df)} nodes")
-
         unique_ids = nodes_df["node_id"].unique()
         id_mapping = pd.Series(range(len(unique_ids)), index=unique_ids)
-
         nodes_df = nodes_df.copy()
         nodes_df["node_id"] = nodes_df["node_id"].map(id_mapping)
-
         edges_df = edges_df.copy()
         edges_df["source_id"] = edges_df["source_id"].map(id_mapping)
         edges_df["target_id"] = edges_df["target_id"].map(id_mapping)
-
         self.edges_df = cudf.from_pandas(edges_df)
         self.nodes_df = cudf.from_pandas(nodes_df)
 
-    def build_cugraph(self):
+    def force_layout(self) -> pa.Table:
         G = cg.Graph()
         G.from_cudf_edgelist(
             self.edges_df,
@@ -46,9 +41,6 @@ class Graph:
             renumber=False,
             vertices=self.nodes_df["node_id"],
         )
-        return G
-
-    def run_forceatlas2(self, G):
         layout = cg.force_atlas2(
             G,
             max_iter=self.spec.max_iter,
@@ -70,3 +62,4 @@ class Graph:
         with pa.ipc.new_stream(sink, table.schema) as writer:
             writer.write_table(table)
         return sink.getvalue()
+
