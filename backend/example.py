@@ -18,39 +18,71 @@ async def websocket_handler(request):
     await ws.prepare(request)
     print("Frontend connected via WebSocket")
 
-    while "arrow_data" not in request.app:
+    while "phase_1_data" not in request.app:
         await asyncio.sleep(0.1)
 
-    data = request.app["arrow_data"]
+    phase_1 = request.app["phase_1_data"]
     await ws.send_json(
         {
             "type": "metadata",
-            "backend_layout_time": data["layout_time"],
-            "node_count": data["node_count"],
-            "edge_count": data["edge_count"],
+            "phase": 1,
+            "backend_layout_time": phase_1["layout_time"],
+            "node_count": phase_1["node_count"],
+            "edge_count": phase_1["edge_count"],
         }
     )
-    await ws.send_bytes(data["layout_bytes"])
-    await ws.send_bytes(data["edges_bytes"])
+    await ws.send_bytes(phase_1["layout_bytes"])
+    await ws.send_bytes(phase_1["edges_bytes"])
+    print(
+        f"Phase 1 streamed: {len(phase_1['layout_bytes'])} + {len(phase_1['edges_bytes'])} bytes"
+    )
 
-    print(f"Streamed {len(data['layout_bytes'])} + {len(data['edges_bytes'])} bytes")
+    phase_1_complete = False
+    async for msg in ws:
+        if msg.type == web.WSMsgType.TEXT:
+            data = json.loads(msg.data)
+            if data.get("type") == "frontend_timings" and data.get("phase") == 1:
+                print("\n--- Phase 1 Frontend Benchmarks ---")
+                print(f"Arrow Parsing: {data['arrow_parsing']}ms")
+                print(f"Data Conversion: {data['data_conversion']}ms")
+                print(f"Edge Preparation: {data['edge_preparation']}ms")
+                print(f"Phase 1 Total: {data['total_time']}ms")
+                phase_1_complete = True
+                break
+
+    if not phase_1_complete:
+        await ws.close()
+        return ws
+
+    print("\nWaiting for phase 2 layout...")
+    while "phase_2_data" not in request.app:
+        await asyncio.sleep(0.1)
+    phase_2 = request.app["phase_2_data"]
+    await ws.send_json(
+        {
+            "type": "metadata",
+            "phase": 2,
+            "backend_layout_time": phase_2["layout_time"],
+            "node_count": phase_2["node_count"],
+            "edge_count": phase_2["edge_count"],
+        }
+    )
+    await ws.send_bytes(phase_2["layout_bytes"])
+    await ws.send_bytes(phase_2["edges_bytes"])
+    print(
+        f"Phase 2 streamed: {len(phase_2['layout_bytes'])} + {len(phase_2['edges_bytes'])} bytes"
+    )
 
     async for msg in ws:
         if msg.type == web.WSMsgType.TEXT:
-            frontend_data = json.loads(msg.data)
-            if frontend_data.get("type") == "frontend_timings":
-                print("\n--- Frontend Benchmarks ---")
-                print(f"Arrow Parsing: {frontend_data['arrow_parsing']}ms")
-                print(f"Data Conversion: {frontend_data['data_conversion']}ms")
-                print(f"Edge Preparation: {frontend_data['edge_preparation']}ms")
-                print(
-                    f"Frontend Total: {frontend_data['arrow_parsing'] + frontend_data['data_conversion'] + frontend_data['edge_preparation']}ms"
-                )
-                print(
-                    f"\n=== TOTAL END-TO-END TIME: {frontend_data['total_time']}ms ===\n"
-                )
+            data = json.loads(msg.data)
+            if data.get("type") == "frontend_timings" and data.get("phase") == 2:
+                print("\n--- Phase 2 Frontend Benchmarks ---")
+                print(f"Arrow Parsing: {data['arrow_parsing']}ms")
+                print(f"Data Conversion: {data['data_conversion']}ms")
+                print(f"Edge Preparation: {data['edge_preparation']}ms")
+                print(f"Phase 2 Total: {data['total_time']}ms")
 
-                # Signal that we're done
                 request.app["frontend_complete"] = True
                 break
         elif msg.type == web.WSMsgType.ERROR:
@@ -80,6 +112,23 @@ def cleanup_processes():
         pass
 
 
+def prepare_arrow_data(layout_cudf, edges_df):
+    layout_data = layout_cudf.to_arrow()
+    edges_arrow = edges_df.to_arrow()
+
+    layout_sink = io.BytesIO()
+    with pa.ipc.new_stream(layout_sink, layout_data.schema) as writer:
+        writer.write_table(layout_data)
+    layout_bytes = layout_sink.getvalue()
+
+    edges_sink = io.BytesIO()
+    with pa.ipc.new_stream(edges_sink, edges_arrow.schema) as writer:
+        writer.write_table(edges_arrow)
+    edges_bytes = edges_sink.getvalue()
+
+    return layout_bytes, edges_bytes
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Create visual force-based layout on vite w/ cugraph",
@@ -99,7 +148,7 @@ def main():
     )
     args = parser.parse_args()
 
-    cleanup_processes()  # Clean up any previous processes (ran into prior issues w/ port confliction)
+    cleanup_processes()
     time.sleep(1)
 
     print("Starting Vite dev server...")
@@ -126,42 +175,23 @@ def main():
     print("Running GPU warmup...")
     _ = graph.force_layout()
 
-    start_layout = time.time()
-    layout_cudf = graph.force_layout()
-    layout_time = (time.time() - start_layout) * 1000
-    print(f"ForceAtlas2 computation: {layout_time:.2f}ms")
+    print("High-Priority Layout (Phase 1)")
+    start_phase_1 = time.time()
+    layout_phase_1 = graph.force_layout()
+    phase_1_time = (time.time() - start_phase_1) * 1000
 
-    start_conversion = time.time()
-    layout_data = graph.to_arrow(layout_cudf)
-    edges_arrow = graph.edges_df.to_arrow()
-    conversion_time = (time.time() - start_conversion) * 1000
-    print(f"GPU → CPU Arrow conversion: {conversion_time:.2f}ms")
+    layout_1_bytes, edges_1_bytes = prepare_arrow_data(layout_phase_1, graph.edges_df)
 
-    total_backend = cpu_to_gpu_time + layout_time + conversion_time
-
-    print(f"CPU → GPU transfer: {cpu_to_gpu_time:.2f}ms")
-    print(f"ForceAtlas2 compute: {layout_time:.2f}ms")
-    print(f"GPU → CPU transfer: {conversion_time:.2f}ms")
-    print(f"TOTAL backend time: {total_backend:.2f}ms")
-
-    layout_sink = io.BytesIO()
-    with pa.ipc.new_stream(layout_sink, layout_data.schema) as writer:
-        writer.write_table(layout_data)
-    layout_bytes = layout_sink.getvalue()
-
-    edges_sink = io.BytesIO()
-    with pa.ipc.new_stream(edges_sink, edges_arrow.schema) as writer:
-        writer.write_table(edges_arrow)
-    edges_bytes = edges_sink.getvalue()
+    print(f"Phase 1 backend time: {phase_1_time:.2f}ms")
 
     async def run_server():
         app = web.Application()
-        app["arrow_data"] = {
-            "layout_time": total_backend,
-            "node_count": len(layout_data),
-            "edge_count": len(edges_arrow),
-            "layout_bytes": layout_bytes,
-            "edges_bytes": edges_bytes,
+        app["phase_1_data"] = {
+            "layout_time": phase_1_time,
+            "node_count": len(layout_phase_1),
+            "edge_count": len(graph.edges_df),
+            "layout_bytes": layout_1_bytes,
+            "edges_bytes": edges_1_bytes,
         }
         app["frontend_complete"] = False
 
@@ -175,8 +205,31 @@ def main():
             except:
                 pass
 
+        # Wait a bit, then compute phase 2 in background
+        await asyncio.sleep(5)
+
+        if graph_spec.enable_batching and graph_spec.batching_mode == "hierarchical":
+            print("Low-Priority Layout (Phase 2)")
+            start_phase_2 = time.time()
+            layout_phase_2 = graph.force_layout_phase_2()
+            phase_2_time = (time.time() - start_phase_2) * 1000
+
+            layout_2_bytes, edges_2_bytes = prepare_arrow_data(
+                layout_phase_2, graph.edges_df
+            )
+
+            print(f"Phase 2 backend time: {phase_2_time:.2f}ms")
+
+            app["phase_2_data"] = {
+                "layout_time": phase_2_time,
+                "node_count": len(layout_phase_2),
+                "edge_count": len(graph.edges_df),
+                "layout_bytes": layout_2_bytes,
+                "edges_bytes": edges_2_bytes,
+            }
+
         try:
-            timeout = 60 if not args.headless else 10
+            timeout = 120 if not args.headless else 20
             start = time.time()
 
             while not app.get("frontend_complete", False):
@@ -184,21 +237,11 @@ def main():
                 if elapsed > timeout:
                     if not args.headless:
                         print(f"\nTimeout waiting for frontend ({timeout}s)")
-                        print("Did you open http://localhost:5173 in your browser?")
                     break
-
-                if not args.headless and int(elapsed) % 5 == 0 and elapsed > 0:
-                    print(f"Waiting for frontend connection... ({int(elapsed)}s)")
 
                 await asyncio.sleep(0.1)
 
             await asyncio.sleep(0.5)
-
-            if app.get("frontend_complete", False):
-                print("Frontend processing complete, shutting down...")
-            else:
-                print("Shutting down (no frontend connection)...")
-
             await runner.cleanup()
             vite_process.terminate()
             try:
@@ -231,4 +274,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

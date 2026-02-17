@@ -3,8 +3,9 @@ from dataclasses import dataclass
 
 @dataclass
 class LayoutSpec:
-    max_iter: int
-    max_edges: int
-    algorithm: str = "force_atlas2"
-    gravity: int = 1.0
-    scaling_ratio: int = 2.0
+    max_edges: int = None
+    max_iter: int = 500
+    scaling_ratio: float = 2.0
+    gravity: float = 1.0
+    enable_batching: bool = False
+    batching_mode: str = "hierarchical"
