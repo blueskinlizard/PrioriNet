@@ -58,12 +58,18 @@ class Graph:
         print(f"{phase_name}: {len(node_ids)} nodes, {len(subgraph_edges)} edges")
 
         if len(subgraph_edges) == 0:
-            print(f"{phase_name}: No edges, returning empty layout")
-            return pd.DataFrame(columns=["node_id", "x", "y"])
+            print(
+                f"{phase_name}: No edges, returning isolated nodes with zero positions"
+            )
+            return pd.DataFrame({"node_id": list(node_ids), "x": 0.0, "y": 0.0})
 
         G = cg.Graph()
         G.from_cudf_edgelist(
-            subgraph_edges, source="source_id", destination="target_id", renumber=True
+            subgraph_edges,
+            source="source_id",
+            destination="target_id",
+            renumber=True,
+            vertices=node_ids_cudf,
         )
         layout = cg.force_atlas2(
             G,
@@ -75,14 +81,8 @@ class Graph:
         layout = layout.rename(columns={"vertex": "node_id"})
         layout_pd = layout.to_pandas()
 
-        connected_node_ids = set()
-        subgraph_edges_pd = subgraph_edges.to_pandas()
-        for _, row in subgraph_edges_pd.iterrows():
-            connected_node_ids.add(row["source_id"])
-            connected_node_ids.add(row["target_id"])
-
-        nodes_in_edges = sorted(list(connected_node_ids))
-        id_map = {i: node_id for i, node_id in enumerate(nodes_in_edges)}
+        nodes_in_order = sorted(list(node_ids))
+        id_map = {i: node_id for i, node_id in enumerate(nodes_in_order)}
         layout_pd["node_id"] = layout_pd["node_id"].map(id_map)
 
         print(f"{phase_name} complete: {len(layout_pd)} nodes positioned")
