@@ -180,6 +180,9 @@ def main():
     layout_phase_1 = graph.force_layout()
     phase_1_time = (time.time() - start_phase_1) * 1000
 
+    overlap_df = Graph.compute_overlap_similarity(graph.get_phase_1_edges())
+    print(f"Phase 1 mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}")
+
     layout_1_bytes, edges_1_bytes = prepare_arrow_data(layout_phase_1, graph.edges_df)
 
     print(f"Phase 1 backend time: {phase_1_time:.2f}ms")
@@ -213,6 +216,11 @@ def main():
             start_phase_2 = time.time()
             layout_phase_2 = graph.force_layout_phase_2()
             phase_2_time = (time.time() - start_phase_2) * 1000
+
+            overlap_df = Graph.compute_overlap_similarity(graph.edges_df)
+            print(
+                f"Phase 2 mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}"
+            )
 
             layout_2_bytes, edges_2_bytes = prepare_arrow_data(
                 layout_phase_2, graph.edges_df

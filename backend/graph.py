@@ -31,7 +31,7 @@ class Graph:
 
     def _random_priority_split(self):
         all_node_ids = self.nodes_df["node_id"].to_pandas().tolist()
-        np.random.seed(42)
+        np.random.seed(41)
         priorities = np.random.random(len(all_node_ids))
 
         threshold = np.median(priorities)
@@ -164,6 +164,23 @@ class Graph:
 
         print("Phase 2 ready for rendering\n")
         return nodes_with_positions
+
+    def get_phase_1_edges(self):
+        node_ids = cudf.Series(list(self._high_priority))
+        return self.edges_df[
+            self.edges_df["source_id"].isin(node_ids)
+            & self.edges_df["target_id"].isin(node_ids)
+        ]
+
+    @staticmethod
+    def compute_overlap_similarity(edges_df):
+        G = cg.Graph()
+        G.from_cudf_edgelist(
+            edges_df,
+            source="source_id",
+            destination="target_id",
+        )
+        return cg.overlap(G)
 
     def to_arrow(self, layout):
         arrow_table = layout.to_arrow()
