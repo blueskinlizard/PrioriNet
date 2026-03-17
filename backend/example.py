@@ -5,6 +5,7 @@ import json
 import subprocess
 import time
 import webbrowser
+from datetime import datetime
 
 import pandas as pd
 import pyarrow as pa
@@ -18,77 +19,56 @@ async def websocket_handler(request):
     await ws.prepare(request)
     print("Frontend connected via WebSocket")
 
-    while "phase_1_data" not in request.app:
-        await asyncio.sleep(0.1)
+    phase_count = request.app["phase_count"]
 
-    phase_1 = request.app["phase_1_data"]
-    await ws.send_json(
-        {
-            "type": "metadata",
-            "phase": 1,
-            "backend_layout_time": phase_1["layout_time"],
-            "node_count": phase_1["node_count"],
-            "edge_count": phase_1["edge_count"],
-        }
-    )
-    await ws.send_bytes(phase_1["layout_bytes"])
-    await ws.send_bytes(phase_1["edges_bytes"])
-    print(
-        f"Phase 1 streamed: {len(phase_1['layout_bytes'])} + {len(phase_1['edges_bytes'])} bytes"
-    )
+    for phase_num in range(1, phase_count + 1):
+        while phase_num not in request.app["phases"]:
+            await asyncio.sleep(0.1)
 
-    phase_1_complete = False
-    async for msg in ws:
-        if msg.type == web.WSMsgType.TEXT:
-            data = json.loads(msg.data)
-            if data.get("type") == "frontend_timings" and data.get("phase") == 1:
-                print("\n--- Phase 1 Frontend Benchmarks ---")
-                print(f"Arrow Parsing: {data['arrow_parsing']}ms")
-                print(f"Data Conversion: {data['data_conversion']}ms")
-                print(f"Edge Preparation: {data['edge_preparation']}ms")
-                print(f"Phase 1 Total: {data['total_time']}ms")
-                phase_1_complete = True
-                break
+        phase_data = request.app["phases"][phase_num]
+        await ws.send_json(
+            {
+                "type": "metadata",
+                "phase": phase_num,
+                "phase_count": phase_count,
+                "backend_layout_time": phase_data["layout_time"],
+                "node_count": phase_data["node_count"],
+                "edge_count": phase_data["edge_count"],
+            }
+        )
+        await ws.send_bytes(phase_data["layout_bytes"])
+        await ws.send_bytes(phase_data["edges_bytes"])
+        print(
+            f"Phase {phase_num} streamed: {len(phase_data['layout_bytes'])} + {len(phase_data['edges_bytes'])} bytes"
+        )
 
-    if not phase_1_complete:
-        await ws.close()
-        return ws
+        got_ack = False
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                if (
+                    data.get("type") == "frontend_timings"
+                    and data.get("phase") == phase_num
+                ):
+                    print(f"\n--- Phase {phase_num} Frontend Benchmarks ---")
+                    print(f"Arrow Parsing: {data['arrow_parsing']}ms")
+                    print(f"Data Conversion: {data['data_conversion']}ms")
+                    print(f"Edge Preparation: {data['edge_preparation']}ms")
+                    print(f"Phase {phase_num} Total: {data['total_time']}ms")
+                    got_ack = True
+                    if phase_num in request.app.get("phase_acks", {}):
+                        request.app["phase_acks"][phase_num].set()
+                    break
+            elif msg.type == web.WSMsgType.ERROR:
+                print(f"WebSocket error: {ws.exception()}")
+                await ws.close()
+                return ws
 
-    print("\nWaiting for phase 2 layout...")
-    while "phase_2_data" not in request.app:
-        await asyncio.sleep(0.1)
-    phase_2 = request.app["phase_2_data"]
-    await ws.send_json(
-        {
-            "type": "metadata",
-            "phase": 2,
-            "backend_layout_time": phase_2["layout_time"],
-            "node_count": phase_2["node_count"],
-            "edge_count": phase_2["edge_count"],
-        }
-    )
-    await ws.send_bytes(phase_2["layout_bytes"])
-    await ws.send_bytes(phase_2["edges_bytes"])
-    print(
-        f"Phase 2 streamed: {len(phase_2['layout_bytes'])} + {len(phase_2['edges_bytes'])} bytes"
-    )
+        if not got_ack:
+            await ws.close()
+            return ws
 
-    async for msg in ws:
-        if msg.type == web.WSMsgType.TEXT:
-            data = json.loads(msg.data)
-            if data.get("type") == "frontend_timings" and data.get("phase") == 2:
-                print("\n--- Phase 2 Frontend Benchmarks ---")
-                print(f"Arrow Parsing: {data['arrow_parsing']}ms")
-                print(f"Data Conversion: {data['data_conversion']}ms")
-                print(f"Edge Preparation: {data['edge_preparation']}ms")
-                print(f"Phase 2 Total: {data['total_time']}ms")
-
-                request.app["frontend_complete"] = True
-                break
-        elif msg.type == web.WSMsgType.ERROR:
-            print(f"WebSocket error: {ws.exception()}")
-            break
-
+    request.app["frontend_complete"] = True
     await ws.close()
     return ws
 
@@ -104,7 +84,6 @@ async def start_websocket_server(app, port=8765):
 
 
 def cleanup_processes():
-    """Kill any lingering Vite processes"""
     try:
         subprocess.run(["pkill", "-f", "vite"], check=False, capture_output=True)
         subprocess.run(["pkill", "-f", "npm run dev"], check=False, capture_output=True)
@@ -115,18 +94,61 @@ def cleanup_processes():
 def prepare_arrow_data(layout_cudf, edges_df):
     layout_data = layout_cudf.to_arrow()
     edges_arrow = edges_df.to_arrow()
-
     layout_sink = io.BytesIO()
     with pa.ipc.new_stream(layout_sink, layout_data.schema) as writer:
         writer.write_table(layout_data)
     layout_bytes = layout_sink.getvalue()
-
     edges_sink = io.BytesIO()
     with pa.ipc.new_stream(edges_sink, edges_arrow.schema) as writer:
         writer.write_table(edges_arrow)
     edges_bytes = edges_sink.getvalue()
-
     return layout_bytes, edges_bytes
+
+
+def run_phase_metrics(
+    graph, layout_cudf, edges_cudf, label, output_path, crossing_sample_size=50_000
+):
+    print(f"\n--- Readability Metrics: {label} ---")
+    result = {
+        "label": label,
+        "timestamp": datetime.now().isoformat(),
+    }
+
+    print(
+        f"  Computing edge crossing angle (sampling {crossing_sample_size:,} pairs)..."
+    )
+    eca = graph.metric_edge_crossing_angle(
+        layout_cudf, edges_cudf, sample_size=crossing_sample_size
+    )
+    result["edge_crossing_angle"] = eca
+    print(
+        f"  Edge Crossing Angle: {eca['score']:.4f} "
+        f"({eca['crossings_found']} crossings / {eca['edges_checked']:,} pairs, "
+        f"{eca['compute_time_ms']:.0f}ms)"
+    )
+
+    print(f"  Computing angular resolution...")
+    ar = graph.metric_angular_resolution(layout_cudf, edges_cudf)
+    result["angular_resolution"] = ar
+    print(
+        f"  Angular Resolution:  {ar['score']:.4f} "
+        f"({ar['nodes_evaluated']:,} nodes, "
+        f"{ar['compute_time_ms']:.0f}ms)"
+    )
+
+    print(f"  Computing edge length uniformity...")
+    elu = graph.metric_edge_length_uniformity(layout_cudf, edges_cudf)
+    result["edge_length_uniformity"] = elu
+    print(
+        f"  Edge Length Uniformity: {elu['score']:.4f} "
+        f"(mean={elu['mean_edge_length']:.2f}, "
+        f"std={elu['std_edge_length']:.2f}, "
+        f"CV={elu['coefficient_of_variation']:.4f}, "
+        f"{elu['compute_time_ms']:.0f}ms)"
+    )
+
+    graph.save_metrics(result, output_path)
+    return result
 
 
 def main():
@@ -137,14 +159,18 @@ def main():
     parser.add_argument("--node_path", metavar="FILE", help="Path of network nodes")
     parser.add_argument("--edge_path", metavar="FILE", help="Path of network edges")
     parser.add_argument(
-        "--layout_spec",
-        metavar="STR",
-        help="JSON for layout calculation spec",
+        "--layout_spec", metavar="STR", help="JSON for layout calculation spec"
     )
     parser.add_argument(
         "--headless",
         action="store_true",
         help="Run without opening browser (for benchmarking)",
+    )
+    parser.add_argument(
+        "--metrics_output",
+        metavar="FILE",
+        default="readability_metrics.json",
+        help="Path for readability metrics JSON output",
     )
     args = parser.parse_args()
 
@@ -180,23 +206,39 @@ def main():
     layout_phase_1 = graph.force_layout()
     phase_1_time = (time.time() - start_phase_1) * 1000
 
-    overlap_df = Graph.compute_overlap_similarity(graph.get_phase_1_edges())
+    overlap_df = Graph.compute_overlap_similarity(graph.get_phase_edges(0))
     print(f"Phase 1 mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}")
 
-    layout_1_bytes, edges_1_bytes = prepare_arrow_data(layout_phase_1, graph.edges_df)
-
+    layout_1_bytes, edges_1_bytes = prepare_arrow_data(
+        layout_phase_1, graph.get_phase_edges(0)
+    )
     print(f"Phase 1 backend time: {phase_1_time:.2f}ms")
+
+    run_phase_metrics(
+        graph=graph,
+        layout_cudf=layout_phase_1,
+        edges_cudf=graph.get_phase_edges(0),
+        label="Phase 1",
+        output_path=args.metrics_output,
+    )
 
     async def run_server():
         app = web.Application()
-        app["phase_1_data"] = {
-            "layout_time": phase_1_time,
-            "node_count": len(layout_phase_1),
-            "edge_count": len(graph.edges_df),
-            "layout_bytes": layout_1_bytes,
-            "edges_bytes": edges_1_bytes,
+        app["phases"] = {
+            1: {
+                "layout_time": phase_1_time,
+                "node_count": len(layout_phase_1),
+                "edge_count": len(graph.get_phase_edges(0)),
+                "layout_bytes": layout_1_bytes,
+                "edges_bytes": edges_1_bytes,
+            }
         }
         app["frontend_complete"] = False
+        app["phase_count"] = (
+            graph_spec.phase_count + 1
+            if graph_spec.enable_batching and graph_spec.batching_mode == "hierarchical"
+            else 1
+        )
 
         runner = await start_websocket_server(app)
 
@@ -208,33 +250,77 @@ def main():
             except:
                 pass
 
-        # Wait a bit, then compute phase 2 in background
-        await asyncio.sleep(5)
+        async def compute_phases():
+            if not (
+                graph_spec.enable_batching
+                and graph_spec.batching_mode == "hierarchical"
+            ):
+                return
 
-        if graph_spec.enable_batching and graph_spec.batching_mode == "hierarchical":
-            print("Low-Priority Layout (Phase 2)")
-            start_phase_2 = time.time()
-            layout_phase_2 = graph.force_layout_phase_2()
-            phase_2_time = (time.time() - start_phase_2) * 1000
+            for i in range(1, graph_spec.phase_count):
+                await app["phase_acks"][i].wait()
 
-            overlap_df = Graph.compute_overlap_similarity(graph.edges_df)
-            print(
-                f"Phase 2 mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}"
+                print(f"Low-Priority Layout (Phase {i + 1})")
+                start_phase = time.time()
+                layout_phase = await asyncio.get_event_loop().run_in_executor(
+                    None, graph.force_layout_phase, i
+                )
+                phase_time = (time.time() - start_phase) * 1000
+
+                overlap_df = Graph.compute_overlap_similarity(graph.get_phase_edges(i))
+                print(
+                    f"Phase {i + 1} mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}"
+                )
+
+                layout_bytes, edges_bytes = prepare_arrow_data(
+                    layout_phase, graph.get_phase_edges(i)
+                )
+                print(f"Phase {i + 1} backend time: {phase_time:.2f}ms")
+
+                run_phase_metrics(
+                    graph=graph,
+                    layout_cudf=layout_phase,
+                    edges_cudf=graph.get_phase_edges(i),
+                    label=f"Phase {i + 1}",
+                    output_path=args.metrics_output,
+                )
+
+                app["phases"][i + 1] = {
+                    "layout_time": phase_time,
+                    "node_count": len(layout_phase),
+                    "edge_count": len(graph.get_phase_edges(i)),
+                    "layout_bytes": layout_bytes,
+                    "edges_bytes": edges_bytes,
+                }
+
+            await app["phase_acks"][graph_spec.phase_count].wait()
+
+            stitch_num = graph_spec.phase_count + 1
+            print(f"Stitch Phase ({stitch_num}): computing cross-phase edges")
+            full_layout = graph.force_layout_phase_stitch()
+            stitch_edges = graph.get_stitch_edges()
+            layout_bytes, edges_bytes = prepare_arrow_data(full_layout, stitch_edges)
+
+            run_phase_metrics(
+                graph=graph,
+                layout_cudf=full_layout,
+                edges_cudf=graph.edges_df,
+                label="Final (Stitch)",
+                output_path=args.metrics_output,
             )
 
-            layout_2_bytes, edges_2_bytes = prepare_arrow_data(
-                layout_phase_2, graph.edges_df
-            )
-
-            print(f"Phase 2 backend time: {phase_2_time:.2f}ms")
-
-            app["phase_2_data"] = {
-                "layout_time": phase_2_time,
-                "node_count": len(layout_phase_2),
-                "edge_count": len(graph.edges_df),
-                "layout_bytes": layout_2_bytes,
-                "edges_bytes": edges_2_bytes,
+            app["phases"][stitch_num] = {
+                "layout_time": 0,
+                "node_count": len(full_layout),
+                "edge_count": len(stitch_edges),
+                "layout_bytes": layout_bytes,
+                "edges_bytes": edges_bytes,
             }
+
+        phase_acks = {i: asyncio.Event() for i in range(1, graph_spec.phase_count + 1)}
+        phase_acks[1].set()
+        app["phase_acks"] = phase_acks
+        asyncio.create_task(compute_phases())
 
         try:
             timeout = 120 if not args.headless else 20
@@ -246,7 +332,6 @@ def main():
                     if not args.headless:
                         print(f"\nTimeout waiting for frontend ({timeout}s)")
                     break
-
                 await asyncio.sleep(0.1)
 
             await asyncio.sleep(0.5)
