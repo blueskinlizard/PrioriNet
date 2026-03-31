@@ -2,11 +2,13 @@ import io
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 import cudf
 import cugraph as cg
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -46,38 +48,76 @@ class Graph:
         print(f"Low Priority: {len(low_priority)} nodes")
         return high_priority, low_priority
 
-    def _layout_subgraph(self, node_ids, edges_df, phase_name, iterations=None):
-        if iterations is None:
-            iterations = self.spec.max_iter
-        node_ids_cudf = cudf.Series(list(node_ids))
-        subgraph_edges = edges_df[
-            edges_df["source_id"].isin(node_ids_cudf)
-            & edges_df["target_id"].isin(node_ids_cudf)
-        ]
-        print(f"{phase_name}: {len(node_ids)} nodes, {len(subgraph_edges)} edges")
-        if len(subgraph_edges) == 0:
-            print(
-                f"{phase_name}: No edges, returning isolated nodes with zero positions"
-            )
-            return pd.DataFrame({"node_id": list(node_ids), "x": 0.0, "y": 0.0})
+    def _layout_subgraph(
+        self,
+        node_ids,
+        edges_df,
+        phase_name,
+        iterations=None,
+        pos_list=None,
+        anchor_ids=None,
+    ):
+        all_node_ids = node_ids
+        if anchor_ids is not None:
+            all_node_ids = node_ids | anchor_ids
+
+        all_node_ids_sorted = sorted(list(all_node_ids))
+        local_map = {orig: i for i, orig in enumerate(all_node_ids_sorted)}
+        reverse_map = {i: orig for orig, i in local_map.items()}
+
+        all_node_ids_cudf = cudf.Series(all_node_ids_sorted)
+        subgraph_edges_pd = (
+            edges_df[
+                edges_df["source_id"].isin(all_node_ids_cudf)
+                & edges_df["target_id"].isin(all_node_ids_cudf)
+            ]
+            .to_pandas()
+            .copy()
+        )
+
+        subgraph_edges_pd["source_id"] = subgraph_edges_pd["source_id"].map(local_map)
+        subgraph_edges_pd["target_id"] = subgraph_edges_pd["target_id"].map(local_map)
+        subgraph_edges_cudf = cudf.from_pandas(subgraph_edges_pd)
+        local_vertices = cudf.Series(list(range(len(all_node_ids_sorted))))
+
+        if pos_list is not None:
+            pos_pd = pos_list.to_pandas().copy()
+            pos_pd["vertex"] = pos_pd["vertex"].map(local_map)
+            pos_pd = pos_pd.dropna(subset=["vertex"])
+            pos_pd["vertex"] = pos_pd["vertex"].astype(int)
+            covered = set(pos_pd["vertex"].tolist())
+            missing = [i for i in range(len(all_node_ids_sorted)) if i not in covered]
+            if missing:
+                filler = pd.DataFrame({"vertex": missing, "x": 0.0, "y": 0.0})
+                pos_pd = pd.concat([pos_pd, filler], ignore_index=True)
+            pos_pd = pos_pd.sort_values("vertex").reset_index(drop=True)
+            pos_list = cudf.from_pandas(pos_pd)
+
         G = cg.Graph()
         G.from_cudf_edgelist(
-            subgraph_edges,
+            subgraph_edges_cudf,
             source="source_id",
             destination="target_id",
-            renumber=True,
-            vertices=node_ids_cudf,
+            renumber=False,
+            vertices=local_vertices,
         )
-        layout = cg.force_atlas2(
-            G,
+
+        fa2_kwargs = dict(
             max_iter=iterations,
             scaling_ratio=self.spec.scaling_ratio,
             gravity=self.spec.gravity,
         )
-        layout = layout.rename(columns={"vertex": "node_id"})
+        if pos_list is not None:
+            fa2_kwargs["pos_list"] = pos_list
+        print(
+            f"[{phase_name}] FA2 input: {len(all_node_ids_sorted)} nodes, {len(subgraph_edges_pd)} edges"
+        )
+        layout = cg.force_atlas2(G, **fa2_kwargs)
         layout_pd = layout.to_pandas()
-        print(f"{phase_name} complete: {len(layout_pd)} nodes positioned")
-        return layout_pd
+        layout_pd["vertex"] = layout_pd["vertex"].map(reverse_map)
+        layout_pd = layout_pd.rename(columns={"vertex": "node_id"})
+
+        return layout_pd[layout_pd["node_id"].isin(node_ids)]
 
     def _merge_subgraph_layouts(self, layout1, layout2):
         merged = pd.concat([layout1, layout2], ignore_index=True)
@@ -93,6 +133,18 @@ class Graph:
         for i, phase in enumerate(phases):
             print(f"Phase {i + 1}: {len(phase)} nodes")
         return phases
+
+    def _make_pos_list_for_phase(self, phase_index: int) -> tuple:
+        if not self._completed_layouts:
+            return None, None
+        prev_merged = pd.concat(self._completed_layouts, ignore_index=True)
+        anchor_ids = set(prev_merged["node_id"].tolist())
+        pos_list = cudf.from_pandas(
+            prev_merged[["node_id", "x", "y"]]
+            .rename(columns={"node_id": "vertex"})
+            .reset_index(drop=True)
+        )
+        return pos_list, anchor_ids
 
     def force_layout(self) -> cudf.DataFrame:
         if not self.spec.enable_batching:
@@ -124,18 +176,85 @@ class Graph:
             phase_count = self.spec.phase_count
             self._phases = self._random_phase_split(phase_count)
             self._completed_layouts = []
-            return self.force_layout_phase(0)
+
+            if self.spec.phase_mode == "parallel":
+                return self._force_layout_parallel()
+            else:
+                return self.force_layout_phase(0)
 
         else:
             raise ValueError(f"Unknown batching_mode: {self.spec.batching_mode}")
 
+    def _force_layout_parallel(self, phase_ready_callback=None) -> cudf.DataFrame:
+        print(f"Running parallel layout across {self.spec.phase_count} phases")
+        if not hasattr(self, "_phases") or self._phases is None:
+            self._phases = self._random_phase_split(self.spec.phase_count)
+        self._completed_layouts = [None] * self.spec.phase_count
+
+        streams = [
+            cp.cuda.Stream(non_blocking=True) for _ in range(self.spec.phase_count)
+        ]
+
+        def run_phase(phase_index):
+            t_start = time.time()
+            node_ids = self._phases[phase_index]
+            phase_name = f"Phase {phase_index + 1}"
+
+            with streams[phase_index]:
+                t_fa2_start = time.time()
+                layout = self._layout_subgraph(
+                    node_ids, self.edges_df, phase_name, iterations=self.spec.max_iter
+                )
+                t_fa2 = (time.time() - t_fa2_start) * 1000
+                streams[phase_index].synchronize()
+
+            layout["is_primary"] = True
+            self._completed_layouts[phase_index] = layout
+
+            t_total = (time.time() - t_start) * 1000
+            print(
+                f"[Thread Phase {phase_index+1}] fa2={t_fa2:.0f}ms  total={t_total:.0f}ms"
+            )
+
+            if phase_ready_callback:
+                phase_ready_callback(phase_index)
+            return layout
+
+        t_launch = time.time()
+        with ThreadPoolExecutor(max_workers=self.spec.phase_count) as executor:
+            futures = [
+                executor.submit(run_phase, i) for i in range(self.spec.phase_count)
+            ]
+            for f in futures:
+                f.result()
+        print(f"[Parallel] all threads joined: {(time.time() - t_launch)*1000:.0f}ms")
+
+        merged = pd.concat(self._completed_layouts, ignore_index=True)
+        merged_cudf = cudf.from_pandas(merged)
+        nodes_with_positions = self.nodes_df.merge(
+            merged_cudf, on="node_id", how="inner"
+        )
+        print(f"Parallel layout complete: {len(nodes_with_positions)} nodes total\n")
+        return nodes_with_positions
+
     def force_layout_phase(self, phase_index: int) -> cudf.DataFrame:
         if not self.spec.enable_batching or self.spec.batching_mode != "hierarchical":
             raise RuntimeError("Phase layout only available for hierarchical batching")
+
         node_ids = self._phases[phase_index]
         phase_name = f"Phase {phase_index + 1}"
+
+        pos_list, anchor_ids = None, None
+        if self.spec.phase_mode == "sequential" and phase_index > 0:
+            pos_list, anchor_ids = self._make_pos_list_for_phase(phase_index)
+
         phase_layout = self._layout_subgraph(
-            node_ids, self.edges_df, phase_name, iterations=self.spec.max_iter
+            node_ids,
+            self.edges_df,
+            phase_name,
+            iterations=self.spec.max_iter,
+            pos_list=pos_list,
+            anchor_ids=anchor_ids,
         )
         phase_layout["is_primary"] = True
         self._completed_layouts.append(phase_layout)

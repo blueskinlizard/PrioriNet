@@ -7,6 +7,7 @@ import time
 import webbrowser
 from datetime import datetime
 
+import cudf
 import pandas as pd
 import pyarrow as pa
 from aiohttp import web
@@ -31,6 +32,7 @@ async def websocket_handler(request):
                 "type": "metadata",
                 "phase": phase_num,
                 "phase_count": phase_count,
+                "is_delta": True,
                 "backend_layout_time": phase_data["layout_time"],
                 "node_count": phase_data["node_count"],
                 "edge_count": phase_data["edge_count"],
@@ -55,6 +57,10 @@ async def websocket_handler(request):
                     print(f"Data Conversion: {data['data_conversion']}ms")
                     print(f"Edge Preparation: {data['edge_preparation']}ms")
                     print(f"Phase {phase_num} Total: {data['total_time']}ms")
+                    print(
+                        f"[T+{(time.time() - request.app['wall_start'])*1000:.0f}ms] "
+                        f"Phase {phase_num} rendered by frontend"
+                    )
                     got_ack = True
                     if phase_num in request.app.get("phase_acks", {}):
                         request.app["phase_acks"][phase_num].set()
@@ -152,6 +158,11 @@ def run_phase_metrics(
 
 
 def main():
+    WALL_START = time.time()
+
+    def wall(label):
+        print(f"[T+{(time.time() - WALL_START)*1000:.0f}ms] {label}")
+
     parser = argparse.ArgumentParser(
         description="Create visual force-based layout on vite w/ cugraph",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -186,6 +197,7 @@ def main():
     )
     time.sleep(3)
     print("Vite server running")
+    wall("vite ready")
 
     print("Loading data...")
     nodes = pd.read_csv(args.node_path)
@@ -197,42 +209,50 @@ def main():
     graph = Graph(nodes, edges, graph_spec)
     cpu_to_gpu_time = (time.time() - start_cpu_gpu) * 1000
     print(f"CPU preprocessing + pandas→cudf: {cpu_to_gpu_time:.2f}ms")
+    wall("data loaded + cudf transfer complete")
 
-    print("Running GPU warmup...")
-    _ = graph.force_layout()
+    if graph_spec.phase_mode != "parallel":
+        print("High-Priority Layout (Phase 1)")
+        start_phase_1 = time.time()
+        layout_phase_1 = graph.force_layout()
+        phase_1_time = (time.time() - start_phase_1) * 1000
 
-    print("High-Priority Layout (Phase 1)")
-    start_phase_1 = time.time()
-    layout_phase_1 = graph.force_layout()
-    phase_1_time = (time.time() - start_phase_1) * 1000
+        overlap_df = Graph.compute_overlap_similarity(graph.get_phase_edges(0))
+        print(
+            f"Phase 1 mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}"
+        )
 
-    overlap_df = Graph.compute_overlap_similarity(graph.get_phase_edges(0))
-    print(f"Phase 1 mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}")
+        layout_1_bytes, edges_1_bytes = prepare_arrow_data(
+            layout_phase_1, graph.get_phase_edges(0)
+        )
+        print(f"Phase 1 backend time: {phase_1_time:.2f}ms")
+        wall("Phase 1 FA2 complete + serialized")
 
-    layout_1_bytes, edges_1_bytes = prepare_arrow_data(
-        layout_phase_1, graph.get_phase_edges(0)
-    )
-    print(f"Phase 1 backend time: {phase_1_time:.2f}ms")
-
-    run_phase_metrics(
-        graph=graph,
-        layout_cudf=layout_phase_1,
-        edges_cudf=graph.get_phase_edges(0),
-        label="Phase 1",
-        output_path=args.metrics_output,
-    )
+        run_phase_metrics(
+            graph=graph,
+            layout_cudf=layout_phase_1,
+            edges_cudf=graph.get_phase_edges(0),
+            label="Phase 1",
+            output_path=args.metrics_output,
+        )
+        wall("Phase 1 metrics complete")
+    else:
+        layout_phase_1 = None
+        phase_1_time = None
+        layout_1_bytes = edges_1_bytes = None
 
     async def run_server():
         app = web.Application()
-        app["phases"] = {
-            1: {
+        app["wall_start"] = WALL_START
+        app["phases"] = {}
+        if graph_spec.phase_mode != "parallel":
+            app["phases"][1] = {
                 "layout_time": phase_1_time,
                 "node_count": len(layout_phase_1),
                 "edge_count": len(graph.get_phase_edges(0)),
                 "layout_bytes": layout_1_bytes,
                 "edges_bytes": edges_1_bytes,
             }
-        }
         app["frontend_complete"] = False
         app["phase_count"] = (
             graph_spec.phase_count + 1
@@ -241,6 +261,7 @@ def main():
         )
 
         runner = await start_websocket_server(app)
+        wall("websocket server started")
 
         if not args.headless:
             print("Open browser to: http://localhost:5173")
@@ -257,49 +278,116 @@ def main():
             ):
                 return
 
-            for i in range(1, graph_spec.phase_count):
-                await app["phase_acks"][i].wait()
-
-                print(f"Low-Priority Layout (Phase {i + 1})")
-                start_phase = time.time()
-                layout_phase = await asyncio.get_event_loop().run_in_executor(
-                    None, graph.force_layout_phase, i
-                )
-                phase_time = (time.time() - start_phase) * 1000
-
-                overlap_df = Graph.compute_overlap_similarity(graph.get_phase_edges(i))
-                print(
-                    f"Phase {i + 1} mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}"
-                )
-
-                layout_bytes, edges_bytes = prepare_arrow_data(
-                    layout_phase, graph.get_phase_edges(i)
-                )
-                print(f"Phase {i + 1} backend time: {phase_time:.2f}ms")
-
-                run_phase_metrics(
-                    graph=graph,
-                    layout_cudf=layout_phase,
-                    edges_cudf=graph.get_phase_edges(i),
-                    label=f"Phase {i + 1}",
-                    output_path=args.metrics_output,
-                )
-
-                app["phases"][i + 1] = {
-                    "layout_time": phase_time,
-                    "node_count": len(layout_phase),
-                    "edge_count": len(graph.get_phase_edges(i)),
-                    "layout_bytes": layout_bytes,
-                    "edges_bytes": edges_bytes,
+            if graph_spec.phase_mode == "parallel":
+                parallel_phase_events = {
+                    i: asyncio.Event() for i in range(graph_spec.phase_count)
                 }
+                loop = asyncio.get_event_loop()
+
+                def on_phase_ready(phase_index):
+                    wall(f"Phase {phase_index + 1} FA2 complete (thread)")
+                    loop.call_soon_threadsafe(parallel_phase_events[phase_index].set)
+
+                executor_future = asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: graph._force_layout_parallel(
+                        phase_ready_callback=on_phase_ready
+                    ),
+                )
+
+                for i in range(graph_spec.phase_count):
+                    await parallel_phase_events[i].wait()
+                    wall(f"Phase {i + 1} event received on event loop")
+
+                    phase_num = i + 1
+                    print(
+                        f"{'High' if i == 0 else 'Low'}-Priority Layout (Phase {phase_num})"
+                    )
+                    start_phase = time.time()
+                    new_layout_pd = graph._completed_layouts[i]
+                    new_layout_cudf = cudf.from_pandas(new_layout_pd)
+                    delta_layout = graph.nodes_df.merge(
+                        new_layout_cudf, on="node_id", how="inner"
+                    )
+                    phase_time = (time.time() - start_phase) * 1000
+
+                    layout_bytes, edges_bytes = prepare_arrow_data(
+                        delta_layout, graph.get_phase_edges(i)
+                    )
+
+                    app["phases"][phase_num] = {
+                        "layout_time": phase_time,
+                        "node_count": len(delta_layout),
+                        "edge_count": len(graph.get_phase_edges(i)),
+                        "layout_bytes": layout_bytes,
+                        "edges_bytes": edges_bytes,
+                    }
+                    print(f"Phase {phase_num} backend time: {phase_time:.2f}ms")
+                    wall(f"Phase {phase_num} ready to stream")
+                    _layout_snapshot = delta_layout.copy()
+                    _edges_snapshot = graph.get_phase_edges(i)
+                    asyncio.get_event_loop().run_in_executor(
+                        None,
+                        run_phase_metrics,
+                        graph,
+                        _layout_snapshot,
+                        _edges_snapshot,
+                        f"Phase {phase_num}",
+                        args.metrics_output,
+                    )
+
+                await executor_future
+
+            else:
+                for i in range(1, graph_spec.phase_count):
+                    await app["phase_acks"][i].wait()
+                    wall(f"Phase {i} ack received, starting Phase {i + 1} FA2")
+
+                    print(f"Low-Priority Layout (Phase {i + 1})")
+                    start_phase = time.time()
+                    layout_phase = await asyncio.get_event_loop().run_in_executor(
+                        None, graph.force_layout_phase, i
+                    )
+                    phase_time = (time.time() - start_phase) * 1000
+
+                    overlap_df = Graph.compute_overlap_similarity(
+                        graph.get_phase_edges(i)
+                    )
+                    print(
+                        f"Phase {i + 1} mean overlap coefficient: {overlap_df['overlap_coeff'].mean():.4f}"
+                    )
+
+                    layout_bytes, edges_bytes = prepare_arrow_data(
+                        layout_phase, graph.get_phase_edges(i)
+                    )
+                    print(f"Phase {i + 1} backend time: {phase_time:.2f}ms")
+
+                    run_phase_metrics(
+                        graph=graph,
+                        layout_cudf=layout_phase,
+                        edges_cudf=graph.get_phase_edges(i),
+                        label=f"Phase {i + 1}",
+                        output_path=args.metrics_output,
+                    )
+
+                    app["phases"][i + 1] = {
+                        "layout_time": phase_time,
+                        "node_count": len(layout_phase),
+                        "edge_count": len(graph.get_phase_edges(i)),
+                        "layout_bytes": layout_bytes,
+                        "edges_bytes": edges_bytes,
+                    }
+                    wall(f"Phase {i + 1} ready to stream")
 
             await app["phase_acks"][graph_spec.phase_count].wait()
+            wall("all phases acked, starting stitch")
 
             stitch_num = graph_spec.phase_count + 1
             print(f"Stitch Phase ({stitch_num}): computing cross-phase edges")
-            full_layout = graph.force_layout_phase_stitch()
             stitch_edges = graph.get_stitch_edges()
-            layout_bytes, edges_bytes = prepare_arrow_data(full_layout, stitch_edges)
+            full_layout = graph.force_layout_phase_stitch()
+            empty_layout = graph.nodes_df.head(0)
+            layout_bytes, edges_bytes = prepare_arrow_data(empty_layout, stitch_edges)
 
             run_phase_metrics(
                 graph=graph,
@@ -311,16 +399,23 @@ def main():
 
             app["phases"][stitch_num] = {
                 "layout_time": 0,
-                "node_count": len(full_layout),
+                "node_count": 0,
                 "edge_count": len(stitch_edges),
                 "layout_bytes": layout_bytes,
                 "edges_bytes": edges_bytes,
             }
+            wall("stitch ready to stream")
 
         phase_acks = {i: asyncio.Event() for i in range(1, graph_spec.phase_count + 1)}
-        phase_acks[1].set()
+        if graph_spec.phase_mode != "parallel":
+            if args.headless:
+                for event in phase_acks.values():
+                    event.set()
+            else:
+                phase_acks[1].set()
         app["phase_acks"] = phase_acks
         asyncio.create_task(compute_phases())
+        await asyncio.sleep(0)
 
         try:
             timeout = 120 if not args.headless else 20
@@ -328,12 +423,13 @@ def main():
 
             while not app.get("frontend_complete", False):
                 elapsed = time.time() - start
+                if args.headless and len(app["phases"]) >= app["phase_count"]:
+                    break
                 if elapsed > timeout:
-                    if not args.headless:
-                        print(f"\nTimeout waiting for frontend ({timeout}s)")
                     break
                 await asyncio.sleep(0.1)
 
+            wall("all phases complete, shutting down")
             await asyncio.sleep(0.5)
             await runner.cleanup()
             vite_process.terminate()

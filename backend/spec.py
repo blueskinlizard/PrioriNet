@@ -10,3 +10,4 @@ class LayoutSpec:
     gravity: float = 1.0
     enable_batching: bool = False
     batching_mode: str = "hierarchical"
+    phase_mode: str = "independent"
