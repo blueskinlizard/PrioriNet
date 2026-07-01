@@ -31,7 +31,9 @@ const DeckGLBenchmark = () => {
   const [benchmarks, setBenchmarks] = useState({});
   const [nodePhaseMap, setNodePhaseMap] = useState(new Map());
   const [hoveredNodeId, setHoveredNodeId] = useState(null);
+  const [selectedNode, setSelectedNode] = useState(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [hiddenPhases, setHiddenPhases] = useState(new Set());
 
   const edgeOpacityRef = useRef(0.15);
   const adjacencyRef = useRef(new Map());
@@ -107,11 +109,22 @@ const DeckGLBenchmark = () => {
       const hasInfluence = edgesTable.schema.fields.some(f => f.name === 'influence');
       const hasPrimary   = layoutTable.schema.fields.some(f => f.name === 'is_primary');
 
+      const CORE_FIELDS = new Set(['node_id', 'x', 'y', 'mass', 'is_primary', 'tagged', 'reactive', 'max_speed']);
+      const extraFields = layoutTable.schema.fields
+          .map(f => f.name)
+          .filter(name => !CORE_FIELDS.has(name));
+
       for (let i = 0; i < layoutTable.numRows; i++) {
           const nodeId   = String(layoutTable.getChild('node_id').get(i));
           const nodeMass = layoutTable.getChild('mass')?.get(i) || 17;
           const nodeSize = Math.max(5, nodeMass / 2);
           const isPrimary = hasPrimary ? layoutTable.getChild('is_primary').get(i) : true;
+
+          const features = {};
+          for (const field of extraFields) {
+              const val = layoutTable.getChild(field)?.get(i);
+              if (val != null) features[field] = val;
+          }
 
           const node = {
               id: nodeId,
@@ -124,7 +137,8 @@ const DeckGLBenchmark = () => {
               x: layoutTable.getChild('x').get(i),
               y: layoutTable.getChild('y').get(i),
               isPrimary,
-              phase
+              phase,
+              features,
           };
           nodeMap.set(nodeId, node);
           accumulatedNodesRef.current.set(nodeId, node);
@@ -217,6 +231,10 @@ const DeckGLBenchmark = () => {
     setHoveredNodeId(object ? object.id : null);
   }, []);
 
+  const onNodeClick = useCallback(({ object }) => {
+    setSelectedNode(prev => (object && prev?.id !== object.id) ? object : null);
+  }, []);
+
   const getEdgeColor = useCallback((d) => {
     const base = edgeOpacityRef.current;
     if (hoveredNodeId === null) return [...d.rgb, Math.round(base * 255)];
@@ -225,10 +243,21 @@ const DeckGLBenchmark = () => {
     return [...d.rgb, alpha];
   }, [hoveredNodeId]);
 
+  const visibleNodes = hiddenPhases.size === 0
+    ? graphData.nodes
+    : graphData.nodes.filter(n => !hiddenPhases.has(nodePhaseMap.get(n.id) ?? n.phase));
+
+  const visibleEdges = hiddenPhases.size === 0
+    ? graphData.edges
+    : graphData.edges.filter(e =>
+        !hiddenPhases.has(nodePhaseMap.get(e.sourceId) ?? 0) &&
+        !hiddenPhases.has(nodePhaseMap.get(e.targetId) ?? 0)
+      );
+
   const layers = [
     new LineLayer({
       id: 'edges',
-      data: graphData.edges,
+      data: visibleEdges,
       getSourcePosition: d => d.sourcePos,
       getTargetPosition: d => d.targetPos,
       getColor: getEdgeColor,
@@ -236,24 +265,30 @@ const DeckGLBenchmark = () => {
       widthMinPixels: 1,
       updateTriggers: {
         getColor: hoveredNodeId,
+        data: hiddenPhases,
       },
     }),
     new ScatterplotLayer({
       id: 'nodes',
-      data: graphData.nodes,
+      data: visibleNodes,
       getPosition: d => [d.x, d.y, 0],
       getRadius: d => d.size,
       getFillColor: d => {
+        if (selectedNode?.id === d.id) return [255, 255, 255, 255];
         const assignedPhase = nodePhaseMap.get(d.id) ?? d.phase;
         const color = getPhaseColor(assignedPhase);
         return [...(d.tagged ? color.tagged : color.base), 255];
       },
+      getRadius: d => selectedNode?.id === d.id ? d.size * 1.6 : d.size,
       radiusMinPixels: 2,
       radiusMaxPixels: 50,
       pickable: true,
       onHover: onNodeHover,
+      onClick: onNodeClick,
       updateTriggers: {
-        getFillColor: nodePhaseMap,
+        getFillColor: [nodePhaseMap, selectedNode],
+        getRadius: selectedNode,
+        data: hiddenPhases,
       },
     }),
   ];
@@ -364,10 +399,42 @@ const DeckGLBenchmark = () => {
               {Array.from({ length: phaseCount }, (_, i) => {
                 const p = i + 1;
                 const color = getPhaseColor(p);
+                const hidden = hiddenPhases.has(p);
                 return (
-                  <div key={p} style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '2px' }}>
-                    <div style={{ width: '12px', height: '12px', borderRadius: '50%', background: color.hex }}></div>
-                    <span>{p === phaseCount ? 'Stitch Phase' : p === 1 ? 'Phase 1 (High Priority)' : `Phase ${p} (Added)`}</span>
+                  <div
+                    key={p}
+                    onClick={() => setHiddenPhases(prev => {
+                      const next = new Set(prev);
+                      next.has(p) ? next.delete(p) : next.add(p);
+                      return next;
+                    })}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      marginBottom: '2px',
+                      cursor: 'pointer',
+                      opacity: hidden ? 0.4 : 1,
+                      userSelect: 'none',
+                      padding: '2px 4px',
+                      borderRadius: '3px',
+                      transition: 'opacity 0.15s, background 0.15s',
+                    }}
+                    onMouseEnter={e => e.currentTarget.style.background = 'rgba(255,255,255,0.08)'}
+                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                  >
+                    <div style={{
+                      width: '12px', height: '12px', borderRadius: '50%',
+                      background: hidden ? '#444' : color.hex,
+                      transition: 'background 0.15s',
+                      flexShrink: 0,
+                    }} />
+                    <span style={{ textDecoration: hidden ? 'line-through' : 'none' }}>
+                      {p === phaseCount ? 'Stitch Phase' : p === 1 ? 'Phase 1 (High Priority)' : `Phase ${p} (Added)`}
+                    </span>
+                    <span style={{ marginLeft: 'auto', opacity: 0.5, fontSize: '10px' }}>
+                      {hidden ? 'hidden' : ''}
+                    </span>
                   </div>
                 );
               })}
@@ -414,6 +481,90 @@ const DeckGLBenchmark = () => {
     );
   };
 
+  const renderNodePanel = () => {
+    if (!selectedNode) return null;
+    const phase = nodePhaseMap.get(selectedNode.id) ?? selectedNode.phase;
+    const color = getPhaseColor(phase);
+
+    const coreRows = [
+      { label: 'Node ID',  value: selectedNode.id },
+      { label: 'Phase',    value: phase },
+      { label: 'Mass',     value: selectedNode.mass?.toFixed(3) ?? '—' },
+      { label: 'Position', value: `(${selectedNode.x?.toFixed(1)}, ${selectedNode.y?.toFixed(1)})` },
+    ];
+
+    const featureRows = Object.entries(selectedNode.features ?? {}).map(([k, v]) => ({
+      label: k.replace(/_/g, ' '),
+      value: typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(4)) : String(v),
+      key: k,
+    }));
+
+    const isPcaScore = k => k === 'pc1' || k === 'pc1_graph';
+    const isGraphMetric = k => ['pagerank', 'degree_centrality', 'eigenvector_centrality', 'betweenness_centrality'].some(m => k.includes(m));
+
+    return (
+      <div style={{
+        position: 'absolute',
+        bottom: '16px',
+        right: '16px',
+        background: 'rgba(0,0,0,0.92)',
+        color: 'white',
+        fontFamily: 'monospace',
+        fontSize: '12px',
+        borderRadius: '8px',
+        minWidth: '260px',
+        maxWidth: '340px',
+        border: `1px solid ${color.hex}40`,
+        overflow: 'hidden',
+      }}>
+        <div style={{
+          background: `rgba(${color.base.join(',')}, 0.2)`,
+          borderBottom: `1px solid ${color.hex}40`,
+          padding: '10px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+        }}>
+          <span style={{ fontWeight: 'bold', color: color.hex }}>
+            Node {selectedNode.id}
+          </span>
+          <button
+            onClick={() => setSelectedNode(null)}
+            style={{
+              background: 'none', border: 'none', color: 'rgba(255,255,255,0.5)',
+              cursor: 'pointer', fontSize: '16px', lineHeight: 1, padding: 0,
+            }}
+          >×</button>
+        </div>
+
+        <div style={{ padding: '10px 14px' }}>
+          {coreRows.map(({ label, value }) => (
+            <div key={label} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+              <span style={{ color: 'rgba(255,255,255,0.5)' }}>{label}</span>
+              <span>{value}</span>
+            </div>
+          ))}
+
+          {featureRows.length > 0 && (
+            <>
+              <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', margin: '8px 0' }} />
+              {featureRows.map(({ label, value, key }) => (
+                <div key={key} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                  <span style={{
+                    color: isPcaScore(key) ? color.hex
+                         : isGraphMetric(key) ? '#94a3b8'
+                         : 'rgba(255,255,255,0.5)',
+                  }}>{label}</span>
+                  <span style={{ fontWeight: isPcaScore(key) ? 'bold' : 'normal' }}>{value}</span>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div style={{ width: '100vw', height: '100vh', position: 'fixed', top: 0, left: 0 }}>
       {loading && (
@@ -429,6 +580,7 @@ const DeckGLBenchmark = () => {
         style={{ background: '#1a1a2e' }}
       />
       {!loading && renderBenchmarkPanel()}
+      {!loading && renderNodePanel()}
     </div>
   );
 };

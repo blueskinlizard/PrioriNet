@@ -1,9 +1,16 @@
 import fcntl
-import io
 import json
 import math
 import multiprocessing as mp
 import time
+
+_wall_start: float | None = None
+
+
+def _ts() -> str:
+    if _wall_start is None:
+        return ""
+    return f"  [T+{time.time() - _wall_start:.1f}s]"
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -17,7 +24,6 @@ import networkx as nx
 import numpy as np
 import nx_cugraph as nxcg
 import pandas as pd
-import pyarrow as pa
 from scipy.spatial import cKDTree
 from spec import LayoutSpec
 
@@ -54,11 +60,11 @@ def _persistent_worker(input_queue, output_queue):
                 dtype=np.float32,
             )
             priority = 1.0 - raw
-            mass = spec.mass_min + priority * (spec.mass_max - spec.mass_min)
+            mass = np.float32(spec.mass_min) + priority * np.float32(spec.mass_max - spec.mass_min)
             node_mass_df = cudf.DataFrame(
                 {
                     "vertex": list(range(len(node_ids_sorted))),
-                    "mass": mass.tolist(),
+                    "mass": cudf.Series(mass, dtype="float32"),
                 }
             )
 
@@ -96,9 +102,6 @@ def _persistent_worker(input_queue, output_queue):
         cp.cuda.Stream.null.synchronize()
 
         layout_pd = layout.to_pandas()
-        print(
-            f"[Worker {phase_index}] x range: {layout_pd['x'].min():.1f} to {layout_pd['x'].max():.1f}, y range: {layout_pd['y'].min():.1f} to {layout_pd['y'].max():.1f}"
-        )
         layout_pd["vertex"] = layout_pd["vertex"].map(reverse_map)
         layout_pd = layout_pd.rename(columns={"vertex": "node_id"})
         layout_pd = layout_pd[layout_pd["node_id"].isin(node_ids)]
@@ -121,7 +124,7 @@ def init_worker_pool(num_workers):
     ]
     for p in _worker_pool:
         p.start()
-    print(f"Worker pool started: {num_workers} persistent CUDA processes")
+    print(f"  Worker pool   | {num_workers} CUDA process{'es' if num_workers > 1 else ''}")
 
 
 def shutdown_worker_pool():
@@ -132,17 +135,30 @@ def shutdown_worker_pool():
 
 
 class Graph:
-    def __init__(self, nodes_df, edges_df, spec: LayoutSpec) -> None:
+    def __init__(
+        self,
+        nodes_df,
+        edges_df,
+        spec: LayoutSpec,
+        domain_cols: list[str] | None = None,
+        domain_weights: list[float] | None = None,
+        pca_metrics: list[str] | None = None,
+    ) -> None:
         self.spec = spec
         self._node_composite_scores = None
+        self._node_score_df = None
+        self._vprint = print if spec.verbose else lambda *a, **k: None
+        self._domain_cols = domain_cols
+        self._domain_weights = domain_weights
+        self._pca_metrics = pca_metrics
         if spec.max_edges and spec.max_edges < len(edges_df):
             edges_df = edges_df.head(spec.max_edges)
             needed_ids = pd.concat(
                 [edges_df["source_id"], edges_df["target_id"]]
             ).unique()
             nodes_df = nodes_df[nodes_df["node_id"].isin(needed_ids)]
-            print(f"Edge limiting: → {len(edges_df)} edges")
-            print(f"Node filtering: → {len(nodes_df)} nodes")
+            self._vprint(f"Edge limiting: → {len(edges_df)} edges")
+            self._vprint(f"Node filtering: → {len(nodes_df)} nodes")
         unique_ids = nodes_df["node_id"].unique()
         id_mapping = pd.Series(range(len(unique_ids)), index=unique_ids)
         nodes_df = nodes_df.copy()
@@ -150,20 +166,9 @@ class Graph:
         edges_df = edges_df.copy()
         edges_df["source_id"] = edges_df["source_id"].map(id_mapping)
         edges_df["target_id"] = edges_df["target_id"].map(id_mapping)
+        self._nodes_pd = nodes_df.copy()
         self.edges_df = cudf.from_pandas(edges_df)
         self.nodes_df = cudf.from_pandas(nodes_df)
-
-    def _random_priority_split(self):
-        all_node_ids = self.nodes_df["node_id"].to_pandas().tolist()
-        np.random.seed(41)
-        priorities = np.random.random(len(all_node_ids))
-        threshold = np.median(priorities)
-        high_priority_mask = priorities >= threshold
-        high_priority = set(np.array(all_node_ids)[high_priority_mask])
-        low_priority = set(np.array(all_node_ids)[~high_priority_mask])
-        print(f"High Priority: {len(high_priority)} nodes")
-        print(f"Low Priority: {len(low_priority)} nodes")
-        return high_priority, low_priority
 
     def _layout_subgraph(
         self,
@@ -229,6 +234,8 @@ class Graph:
             vertex_radius=self._make_vertex_radius(len(all_node_ids_sorted)),
             vertex_mass=self._make_vertex_mass(all_node_ids_sorted, score_lookup),
         )
+        if pos_list is not None:
+            fa2_kwargs["pos_list"] = pos_list
         print(
             f"[{phase_name}] FA2 input: {len(all_node_ids_sorted)} nodes, {len(subgraph_edges_pd)} edges"
         )
@@ -238,11 +245,6 @@ class Graph:
         layout_pd = layout_pd.rename(columns={"vertex": "node_id"})
 
         return layout_pd[layout_pd["node_id"].isin(node_ids)]
-
-    def _merge_subgraph_layouts(self, layout1, layout2):
-        merged = pd.concat([layout1, layout2], ignore_index=True)
-        print(f"Merged layout: {len(merged)} total nodes")
-        return merged
 
     def _random_phase_split(self, phase_count):
         all_node_ids = self.nodes_df["node_id"].to_pandas().tolist()
@@ -305,7 +307,7 @@ class Graph:
             nodes_with_positions = self.nodes_df.merge(
                 layout, on="node_id", how="inner"
             )
-            return nodes_with_positions
+            return self._attach_scores(nodes_with_positions)
 
         elif self.spec.batching_mode == "hierarchical":
             phase_count = self.spec.phase_count
@@ -321,7 +323,7 @@ class Graph:
             raise ValueError(f"Unknown batching_mode: {self.spec.batching_mode}")
 
     def _force_layout_parallel(self, phase_ready_callback=None) -> cudf.DataFrame:
-        print(f"Running parallel layout across {self.spec.phase_count} phases")
+        self._vprint(f"Running parallel layout across {self.spec.phase_count} phases")
         if not hasattr(self, "_phases") or self._phases is None:
             self._phases = self._phase_split(self.spec.phase_count)
         self._completed_layouts = [None] * self.spec.phase_count
@@ -342,7 +344,7 @@ class Graph:
             subgraph_edges_pd["target_id"] = subgraph_edges_pd["target_id"].map(
                 local_map
             )
-            print(
+            self._vprint(
                 f"[Phase {i+1}] FA2 input: {len(node_ids_sorted)} nodes, {len(subgraph_edges_pd)} edges"
             )
             score_lookup = None
@@ -367,7 +369,7 @@ class Graph:
 
         t_launch = time.time()
         results = [_worker_output_queue.get() for _ in range(self.spec.phase_count)]
-        print(f"[Parallel] all processes done: {(time.time() - t_launch)*1000:.0f}ms")
+        self._vprint(f"[Parallel] all processes done: {(time.time() - t_launch)*1000:.0f}ms")
 
         for phase_index, layout_pd in sorted(results):
             self._completed_layouts[phase_index] = layout_pd
@@ -379,8 +381,8 @@ class Graph:
         nodes_with_positions = self.nodes_df.merge(
             merged_cudf, on="node_id", how="inner"
         )
-        print(f"Parallel layout complete: {len(nodes_with_positions)} nodes total\n")
-        return nodes_with_positions
+        self._vprint(f"Parallel layout complete: {len(nodes_with_positions)} nodes total\n")
+        return self._attach_scores(nodes_with_positions)
 
     def force_layout_phase(self, phase_index: int) -> cudf.DataFrame:
         if not self.spec.enable_batching or self.spec.batching_mode != "hierarchical":
@@ -421,7 +423,7 @@ class Graph:
         print(
             f"{phase_name} ready for rendering ({len(nodes_with_positions)} nodes total)\n"
         )
-        return nodes_with_positions
+        return self._attach_scores(nodes_with_positions)
 
     def get_phase_edges(self, phase_index: int):
         node_ids = cudf.Series(list(self._phases[phase_index]))
@@ -449,7 +451,7 @@ class Graph:
         cross_phase = cudf.from_pandas(
             edges_pd[~edges_pd.index.isin(intra_phase_indices)]
         )
-        print(f"Stitch: {len(cross_phase)} cross-phase edges")
+        self._vprint(f"Stitch: {len(cross_phase)} cross-phase edges")
         return cross_phase
 
     def force_layout_phase_stitch(self) -> cudf.DataFrame:
@@ -498,6 +500,12 @@ class Graph:
             else np.empty((0, 2), dtype=np.int64)
         )
         return positions, edges_arr, id_to_idx
+
+    def _attach_scores(self, nodes_with_positions: cudf.DataFrame) -> cudf.DataFrame:
+        if self._node_score_df is None:
+            return nodes_with_positions
+        scores_cudf = cudf.from_pandas(self._node_score_df)
+        return nodes_with_positions.merge(scores_cudf, on="node_id", how="left")
 
     def metric_stress(
         self,
@@ -913,7 +921,7 @@ class Graph:
                 print(f"Phase {i + 1}: 0 nodes (empty)")
                 continue
             hi = node_degrees[node_degrees["node_id"].isin(phase)]["degree"]
-            print(
+            self._vprint(
                 f"Phase {i + 1}: {len(phase)} nodes  "
                 f"(degree range {int(hi.min())}–{int(hi.max())}, "
                 f"mean {hi.mean():.1f})"
@@ -921,7 +929,7 @@ class Graph:
         return phases
 
     def _refine_phases(self, phases, adjacency, max_iterations=10):
-        refinement_mode = self._get_refinement_mode()
+        refinement_mode = self.spec.refinement_mode
         if refinement_mode == "none":
             return phases
 
@@ -1019,9 +1027,12 @@ class Graph:
                         swapped_nodes.add(candidate)
                     swaps += 1
 
-            print(f"Refinement iteration {iteration + 1}: {swaps} swaps")
+            self._vprint(f"Refinement iteration {iteration + 1}: {swaps} swaps")
             if swaps == 0:
+                print(f"  Refinement    | converged in {iteration + 1} iteration{'s' if iteration > 0 else ''}{_ts()}")
                 break
+        else:
+            print(f"Refinement hit max_iterations={max_iterations}")
 
         return phases
 
@@ -1060,7 +1071,7 @@ class Graph:
                 print(f"Phase {i + 1}: 0 nodes (empty)")
                 continue
             hi = node_scores[node_scores["node_id"].isin(phase)]["score"]
-            print(
+            self._vprint(
                 f"Phase {i + 1}: {len(phase)} nodes  "
                 f"(pagerank range {hi.min():.6f}–{hi.max():.6f}, "
                 f"mean {hi.mean():.6f})"
@@ -1099,7 +1110,7 @@ class Graph:
                 print(f"Phase {i + 1}: 0 nodes (empty)")
                 continue
             hi = node_scores[node_scores["node_id"].isin(phase)]["score"]
-            print(
+            self._vprint(
                 f"Phase {i + 1}: {len(phase)} nodes  "
                 f"(eigenvector range {hi.min():.6f}–{hi.max():.6f}, "
                 f"mean {hi.mean():.6f})"
@@ -1121,7 +1132,9 @@ class Graph:
         def elapsed():
             return f"{(time.time() - t0)*1000:.0f}ms"
 
-        print(f"[PCA] Starting PCA priority split (phase_count={phase_count})")
+        vprint = self._vprint
+        _w = 47
+        print(f"\n─── Phase Split {'─' * (_w - len('Phase Split'))}")
 
         if metrics is None:
             metrics = ["degree_centrality", "pagerank", "eigenvector_centrality"]
@@ -1150,21 +1163,22 @@ class Graph:
                     raise ValueError(f"domain_df has no column '{col}'")
             graph_total_weight = 1.0 - total_domain_weight
             graph_metric_weight = graph_total_weight / len(metrics)
-            print(
-                f"[PCA] Domain features={domain_cols} weights={domain_weights} total={total_domain_weight:.2f} | "
-                f"graph total={graph_total_weight:.2f} (each metric={graph_metric_weight:.3f})"
-            )
 
-        print(f"[PCA] Metrics requested: {metrics}")
+        n_nodes = len(self.nodes_df)
+        metrics_str = ", ".join(metrics)
+        print(f"  Nodes         | {n_nodes:,}  |  phases: {phase_count}")
+        print(f"  Graph metrics | {metrics_str}")
+        if use_domain:
+            domain_str = "  ".join(f"{c}×{w}" for c, w in zip(domain_cols, domain_weights))
+            print(f"  Domain        | {domain_str}  →  graph weight {graph_total_weight:.2f}/metric")
 
         all_node_ids = self.nodes_df["node_id"].to_pandas().tolist()
         n = len(all_node_ids)
         score_df = pd.DataFrame({"node_id": all_node_ids})
         edges_pd = self.edges_df[["source_id", "target_id"]].to_pandas()
-        print(f"[PCA] Nodes={n:,} | Edges={len(edges_pd):,} | {elapsed()}")
 
         if use_domain:
-            print(f"[PCA] Merging domain features {domain_cols}... | {elapsed()}")
+            vprint(f"[PCA] Merging domain features {domain_cols}... | {elapsed()}")
             score_df = score_df.merge(
                 domain_df[["node_id"] + domain_cols], on="node_id", how="left"
             )
@@ -1175,82 +1189,66 @@ class Graph:
                         f"[PCA] WARNING: {missing:,} nodes missing '{col}', filling with 0"
                     )
                 score_df[col] = score_df[col].fillna(0.0)
-                print(
+                vprint(
                     f"[PCA] '{col}' range=[{score_df[col].min():.4f}, {score_df[col].max():.4f}]"
                 )
-            print(f"[PCA] Domain merge done | {elapsed()}")
+            vprint(f"[PCA] Domain merge done | {elapsed()}")
 
-        if "degree_centrality" in metrics:
-            print(f"[PCA] Computing degree centrality... | {elapsed()}")
-            degree = (
-                pd.concat([edges_pd["source_id"], edges_pd["target_id"]])
-                .value_counts()
-                .rename("degree_centrality")
-                .reset_index()
-                .rename(columns={"index": "node_id"})
-            )
-            score_df = score_df.merge(degree, on="node_id", how="left").fillna(
-                {"degree_centrality": 0}
-            )
-            print(
-                f"[PCA] Degree centrality done. range=[{score_df['degree_centrality'].min():.4f}, "
-                f"{score_df['degree_centrality'].max():.4f}] | {elapsed()}"
-            )
+        vprint(f"[PCA] Building nxcg graph... | {elapsed()}")
+        G = self._build_nxcg_graph()
+        vprint(f"[PCA] nxcg graph built | {elapsed()}")
 
-        if "pagerank" in metrics or "eigenvector_centrality" in metrics:
-            print(f"[PCA] Building nxcg graph... | {elapsed()}")
-            G = self._build_nxcg_graph()
-            print(f"[PCA] nxcg graph built | {elapsed()}")
-
-            if "pagerank" in metrics:
-                print(f"[PCA] Computing PageRank (GPU)... | {elapsed()}")
-                pr = nx.pagerank(G)
-                score_df["pagerank"] = score_df["node_id"].map(pr).fillna(0.0)
-                print(
-                    f"[PCA] PageRank done. range=[{score_df['pagerank'].min():.6f}, "
-                    f"{score_df['pagerank'].max():.6f}] | {elapsed()}"
-                )
-
-            if "eigenvector_centrality" in metrics:
-                print(
-                    f"[PCA] Computing eigenvector centrality (max_iter=1000)... | {elapsed()}"
-                )
-                try:
-                    ec = nx.eigenvector_centrality(G, max_iter=1000)
-                except nx.PowerIterationFailedConvergence:
-                    print(
-                        f"[PCA] WARNING: eigenvector centrality failed to converge, skipping | {elapsed()}"
-                    )
-                    metrics = [m for m in metrics if m != "eigenvector_centrality"]
+        failed = []
+        for metric in list(metrics):
+            fn = getattr(nx, metric, None)
+            if fn is None:
+                print(f"  WARNING       | nx.{metric} not found, skipping")
+                failed.append(metric)
+                continue
+            vprint(f"[PCA] Computing nx.{metric}... | {elapsed()}")
+            try:
+                scores = fn(G)
+            except nx.PowerIterationFailedConvergence:
+                print(f"  WARNING       | nx.{metric} failed to converge, skipping")
+                failed.append(metric)
+                continue
+            except Exception as e:
+                err_str = str(e)
+                if "bad_alloc" in err_str or "out_of_memory" in err_str or "MemoryError" in err_str:
+                    reason = "out of GPU memory"
                 else:
-                    score_df["eigenvector_centrality"] = (
-                        score_df["node_id"].map(ec).fillna(0.0)
-                    )
-                    print(
-                        f"[PCA] Eigenvector centrality done. range=[{score_df['eigenvector_centrality'].min():.6f}, "
-                        f"{score_df['eigenvector_centrality'].max():.6f}] | {elapsed()}"
-                    )
+                    reason = err_str[:80]
+                print(f"  WARNING       | nx.{metric} skipped ({reason})")
+                failed.append(metric)
+                continue
+            score_df[metric] = score_df["node_id"].map(scores).fillna(0.0)
+            vprint(
+                f"[PCA] {metric} done. range=[{score_df[metric].min():.6f}, "
+                f"{score_df[metric].max():.6f}] | {elapsed()}"
+            )
+
+        metrics = [m for m in metrics if m not in failed]
 
         if len(metrics) == 0:
             raise ValueError("No metrics available for PCA phase split")
 
         all_features = metrics + (domain_cols if use_domain else [])
-        print(f"[PCA] Active features: {all_features} | {elapsed()}")
+        vprint(f"[PCA] Active features: {all_features} | {elapsed()}")
 
-        print(f"[PCA] Ranking and normalizing all features... | {elapsed()}")
+        vprint(f"[PCA] Ranking and normalizing features... | {elapsed()}")
         for f in all_features:
             score_df[f"rank_{f}"] = score_df[f].rank(ascending=False, method="average")
             score_df[f"norm_{f}"] = score_df[f"rank_{f}"] / n
-            print(
+            vprint(
                 f"[PCA]   norm_{f}: range=[{score_df[f'norm_{f}'].min():.4f}, {score_df[f'norm_{f}'].max():.4f}]"
             )
 
         if len(all_features) == 1:
-            print(f"[PCA] Only 1 feature — sorting directly | {elapsed()}")
+            vprint(f"[PCA] Only 1 feature — sorting directly | {elapsed()}")
             score_df = score_df.sort_values(f"norm_{all_features[0]}", ascending=True)
             ordered_ids = score_df["node_id"].tolist()
         else:
-            print(f"[PCA] Stage 1 — PCA on graph metrics {metrics}... | {elapsed()}")
+            vprint(f"[PCA] Stage 1 — PCA on graph metrics {metrics}... | {elapsed()}")
             graph_matrix = score_df[[f"norm_{m}" for m in metrics]].values
             pca = PCA(n_components=1)
             pc1_graph = pca.fit_transform(graph_matrix).flatten()
@@ -1259,63 +1257,47 @@ class Graph:
             loadings = {
                 m: round(float(v), 4) for m, v in zip(metrics, pca.components_[0])
             }
-            print(f"[PCA] Graph PCA explained variance: {explained:.3f}")
-            print(f"[PCA] Graph PCA loadings: {loadings}")
+            loadings_str = "  ".join(f"{m} {v:+.3f}" for m, v in loadings.items())
+            print(f"  Explained var | {explained:.3f}")
+            print(f"  PC1 loadings  | {loadings_str}")
             if explained < 0.6:
-                print(
-                    f"[PCA] WARNING: low explained variance ({explained:.3f}) — graph metrics may conflict"
-                )
+                print(f"  WARNING       | low explained variance ({explained:.3f}) — metrics may conflict")
 
             mean_graph_rank = graph_matrix.mean(axis=1)
             corr = np.corrcoef(pc1_graph, mean_graph_rank)[0, 1]
-            print(f"[PCA] PC1 vs mean graph rank correlation: {corr:.4f}")
+            vprint(f"[PCA] PC1 vs mean graph rank correlation: {corr:.4f}")
             if corr < 0:
-                print(f"[PCA] Flipping PC1 direction")
+                vprint(f"[PCA] Flipping PC1 direction")
                 pc1_graph = -pc1_graph
 
             pc1_min, pc1_max = pc1_graph.min(), pc1_graph.max()
             pc1_norm = (pc1_graph - pc1_min) / (pc1_max - pc1_min + 1e-10)
             score_df["pc1_graph"] = pc1_norm
-            print(
-                f"[PCA] PC1 graph (normalized) range: [{pc1_norm.min():.4f}, {pc1_norm.max():.4f}] | {elapsed()}"
-            )
 
             if use_domain:
-                print(
-                    f"[PCA] Stage 2 — weighted sum: graph*{graph_total_weight:.2f} + domain features | {elapsed()}"
-                )
+                vprint(f"[PCA] Stage 2 — weighted sum: graph*{graph_total_weight:.2f} + domain | {elapsed()}")
                 composite = pc1_norm * graph_total_weight
                 for col, w in zip(domain_cols, domain_weights):
                     composite = composite + score_df[f"norm_{col}"].values * w
-                    print(f"[PCA]   + norm_{col} * {w:.2f}")
+                    vprint(f"[PCA]   + norm_{col} * {w:.2f}")
             else:
                 composite = pc1_norm
 
             score_df["pc1"] = composite
-            print(
-                f"[PCA] Final composite range: [{composite.min():.4f}, {composite.max():.4f}] | {elapsed()}"
-            )
+            print(f"  Composite     | [{composite.min():.4f}, {composite.max():.4f}]")
             score_df = score_df.sort_values("pc1", ascending=True)
             ordered_ids = score_df["node_id"].tolist()
 
-        print(f"[PCA] Splitting into {phase_count} phases... | {elapsed()}")
         chunks = np.array_split(ordered_ids, phase_count)
         phases = [set(chunk.tolist()) for chunk in chunks]
 
-        print(
-            f"[PCA] Building adjacency for refinement ({len(edges_pd):,} edges)... | {elapsed()}"
-        )
+        vprint(f"[PCA] Building adjacency ({len(edges_pd):,} edges)... | {elapsed()}")
         adjacency = {}
         for row in edges_pd.itertuples(index=False):
             adjacency.setdefault(row.source_id, []).append(row.target_id)
             adjacency.setdefault(row.target_id, []).append(row.source_id)
-        print(
-            f"[PCA] Adjacency built ({len(adjacency):,} nodes with edges) | {elapsed()}"
-        )
 
-        print(f"[PCA] Running phase refinement... | {elapsed()}")
         phases = self._refine_phases(phases, adjacency)
-        print(f"[PCA] Refinement done | {elapsed()}")
 
         if (
             hasattr(self.spec, "max_interphase_edges")
@@ -1331,26 +1313,57 @@ class Graph:
                 score_col=score_col,
             )
 
+        print()
         for i, phase in enumerate(phases):
             if not phase:
-                print(f"[PCA] Phase {i + 1}: 0 nodes (empty)")
+                print(f"  Phase {i + 1}      | 0 nodes (empty)")
                 continue
             phase_scores = score_df[score_df["node_id"].isin(phase)]
             if "pc1" in score_df.columns:
                 pc1_vals = phase_scores["pc1"]
                 print(
-                    f"[PCA] Phase {i + 1}: {len(phase):,} nodes "
-                    f"(composite range {pc1_vals.min():.4f}–{pc1_vals.max():.4f}, "
-                    f"mean {pc1_vals.mean():.4f})"
+                    f"  Phase {i + 1}      | {len(phase):,} nodes  "
+                    f"composite {pc1_vals.min():.3f}–{pc1_vals.max():.3f}  "
+                    f"mean {pc1_vals.mean():.3f}"
                 )
             else:
                 vals = phase_scores[f"norm_{all_features[0]}"]
                 print(
-                    f"[PCA] Phase {i + 1}: {len(phase):,} nodes "
-                    f"(norm_{all_features[0]} range {vals.min():.4f}–{vals.max():.4f})"
+                    f"  Phase {i + 1}      | {len(phase):,} nodes  "
+                    f"score {vals.min():.3f}–{vals.max():.3f}"
                 )
 
-        print(f"[PCA] Phase split complete | total={elapsed()}")
+        feature_cols = [c for c in all_features if c in score_df.columns]
+        if feature_cols:
+            col_means = {
+                col: [
+                    score_df[score_df["node_id"].isin(phase)][col].mean()
+                    if phase else float("nan")
+                    for phase in phases
+                ]
+                for col in feature_cols
+            }
+            use_sci = {
+                col: any(0 < abs(v) < 0.01 for v in col_means[col] if v == v)
+                for col in feature_cols
+            }
+            print(f"\n  Average features per phase:")
+            header = f"  {'Feature':<30}" + "".join(f"  {'Phase '+str(i+1):>12}" for i in range(len(phases)))
+            print(header)
+            print("  " + "-" * (30 + 14 * len(phases)))
+            for col in feature_cols:
+                row = f"  {col:<30}"
+                for mean in col_means[col]:
+                    if mean != mean:
+                        row += f"  {'nan':>12}"
+                    elif use_sci[col]:
+                        row += f"  {mean:>12.4e}"
+                    else:
+                        row += f"  {mean:>12.4f}"
+                print(row)
+            print()
+
+        print(f"\n  Phase split   | {elapsed()} total{_ts()}")
         self._node_composite_scores = (
             score_df[["node_id", "pc1"]].copy()
             if "pc1" in score_df.columns
@@ -1358,6 +1371,8 @@ class Graph:
                 columns={f"norm_{all_features[0]}": "pc1"}
             )
         )
+        drop_cols = [c for c in score_df.columns if c.startswith("rank_") or c.startswith("norm_")]
+        self._node_score_df = score_df.drop(columns=drop_cols).copy()
         return phases
 
     def _enforce_interphase_edge_budget(
@@ -1405,13 +1420,11 @@ class Graph:
             )
 
         n_phases = len(phases)
-        print(
-            f"[Budget] Enforcing max_interphase_edges={max_interphase_edges} per phase"
-        )
+        print(f"  Budget        | enforcing max_interphase_edges={max_interphase_edges}")
 
         for iteration in range(max_iterations):
             interphase_counts = [count_interphase_edges(i) for i in range(n_phases)]
-            print(
+            self._vprint(
                 f"[Budget] Iteration {iteration + 1}: inter-phase edges per phase = {interphase_counts}"
             )
 
@@ -1421,9 +1434,7 @@ class Graph:
                 if c > max_interphase_edges
             ]
             if not over_budget:
-                print(
-                    f"[Budget] All phases within budget after {iteration + 1} iterations"
-                )
+                print(f"  Budget        | all phases within budget ({iteration + 1} iterations)")
                 break
 
             moved_nodes = set()
@@ -1461,18 +1472,16 @@ class Graph:
                     moved_nodes.add(node)
                     total_moves += 1
 
-            print(f"[Budget] Iteration {iteration + 1}: moved {total_moves} nodes")
+            self._vprint(f"[Budget] Iteration {iteration + 1}: moved {total_moves} nodes")
 
             if total_moves == 0:
-                print(
-                    f"[Budget] No improving moves found — stopping at iteration {iteration + 1}"
-                )
+                print(f"  Budget        | no improving moves, stopped at iteration {iteration + 1}")
                 break
         else:
             final_counts = [count_interphase_edges(i) for i in range(n_phases)]
             print(
-                f"[Budget] WARNING: hit max_iterations={max_iterations}, "
-                f"final inter-phase edges = {final_counts}"
+                f"  WARNING       | budget hit max_iterations={max_iterations}, "
+                f"final counts={final_counts}"
             )
 
         return phases
@@ -1485,27 +1494,25 @@ class Graph:
         elif self.spec.priority_mode == "eigenvector_centrality":
             return self._eigenvector_centrality_phase_split(phase_count)
         elif self.spec.priority_mode == "pca":
-            return self._pca_priority_phase_split(phase_count)
+            return self._pca_priority_phase_split(
+                phase_count,
+                metrics=self._pca_metrics,
+                domain_df=self._nodes_pd if self._domain_cols else None,
+                domain_cols=self._domain_cols,
+                domain_weights=self._domain_weights,
+            )
         elif self.spec.priority_mode.startswith("pca:"):
             # e.g. "pca:degree_centrality,pagerank"
             chosen = self.spec.priority_mode.split(":", 1)[1].split(",")
-            return self._pca_priority_phase_split(phase_count, metrics=chosen)
+            return self._pca_priority_phase_split(
+                phase_count,
+                metrics=self._pca_metrics or chosen,
+                domain_df=self._nodes_pd if self._domain_cols else None,
+                domain_cols=self._domain_cols,
+                domain_weights=self._domain_weights,
+            )
         else:
             return self._random_phase_split(phase_count)
-
-    def _get_refinement_mode(self):
-        if self.spec.priority_mode in (
-            "degree_centrality",
-            "pagerank",
-            "eigenvector_centrality",
-            "pca",
-        ) or self.spec.priority_mode.startswith("pca:"):
-            return "none"
-        elif self.spec.priority_mode in ("degree_centrality_promote",):
-            return "promote"
-        elif self.spec.priority_mode in ("degree_centrality_bidirectional",):
-            return "bidirectional"
-        return "none"
 
     def _make_vertex_mass(
         self, node_ids_sorted: list, score_lookup: dict | None
@@ -1519,14 +1526,14 @@ class Graph:
         )
 
         priority = 1.0 - raw
-        min_mass = self.spec.mass_min
-        max_mass = self.spec.mass_max
+        min_mass = np.float32(self.spec.mass_min)
+        max_mass = np.float32(self.spec.mass_max)
         mass = min_mass + priority * (max_mass - min_mass)
 
         return cudf.DataFrame(
             {
                 "vertex": list(range(len(node_ids_sorted))),
-                "mass": mass.tolist(),
+                "mass": cudf.Series(mass, dtype="float32"),
             }
         )
 
@@ -1550,11 +1557,3 @@ class Graph:
         self._append_metrics_to_json(result, output_path)
         print(f"  Saved to {output_path}")
 
-    def to_arrow(self, layout):
-        return layout.to_arrow()
-
-    def get_arrow_stream(self, table: pa.Table):
-        sink = io.BytesIO()
-        with pa.ipc.new_stream(sink, table.schema) as writer:
-            writer.write_table(table)
-        return sink.getvalue()

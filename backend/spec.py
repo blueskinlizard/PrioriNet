@@ -21,3 +21,9 @@ class LayoutSpec:
     mass_min: float = 1.0
     mass_max: float = 5.0
     mass_score_source: str = "pc1"
+    refinement_mode: str = "none"
+    verbose: bool = False
+    run_metrics: bool = False
+    metric_stress_samples: int = 2000
+    metric_np_samples: int = 5000
+    metric_crossing_samples: int = 2_000_000
