@@ -23,6 +23,8 @@ const phaseColors = [
 
 const getPhaseColor = (phase) => phaseColors[(phase - 1) % phaseColors.length];
 
+const SCREENSHOT_MODE = new URLSearchParams(window.location.search).has('screenshot');
+
 const DeckGLBenchmark = () => {
   const [graphData, setGraphData] = useState({ nodes: [], edges: [] });
   const [loading, setLoading] = useState(true);
@@ -35,6 +37,8 @@ const DeckGLBenchmark = () => {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [hiddenPhases, setHiddenPhases] = useState(new Set());
 
+  const [viewState, setViewState] = useState({ target: [0, 0, 0], zoom: 0 });
+
   const edgeOpacityRef = useRef(0.15);
   const adjacencyRef = useRef(new Map());
   const timingsRef = useRef({});
@@ -42,6 +46,27 @@ const DeckGLBenchmark = () => {
   const nodePhaseMapRef = useRef(new Map());
   const accumulatedEdgesRef = useRef([]);
   const accumulatedNodesRef = useRef(new Map());
+
+  const fitBounds = useCallback(() => {
+    const nodes = Array.from(accumulatedNodesRef.current.values());
+    if (nodes.length === 0) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const rangeX = maxX - minX || 1;
+    const rangeY = maxY - minY || 1;
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const padding = 0.9;
+    const zoom = Math.log2(Math.min(W / rangeX, H / rangeY) * padding);
+    setViewState({ target: [cx, cy, 0], zoom });
+  }, []);
 
   const buildAdjacency = useCallback((edges) => {
     const adj = new Map();
@@ -55,41 +80,76 @@ const DeckGLBenchmark = () => {
   }, []);
 
   useEffect(() => {
-      const ws = new WebSocket('ws://localhost:8765/ws');
-      wsRef.current = ws;
+    if (!SCREENSHOT_MODE) return;
+    window.__priorinetSetHiddenPhases = (arr) => {
+      setHiddenPhases(new Set(Array.isArray(arr) ? arr : []));
+    };
+    window.__priorinetShowOnlyPhase = (p) => {
+      const total = window.__priorinetTotalPhases || 0;
+      const hide = [];
+      for (let i = 1; i <= total; i++) if (i !== p) hide.push(i);
+      setHiddenPhases(new Set(hide));
+    };
+    window.__priorinetShowAllPhases = () => setHiddenPhases(new Set());
+    window.__priorinetFitBounds = () => fitBounds();
+    return () => {
+      delete window.__priorinetSetHiddenPhases;
+      delete window.__priorinetShowOnlyPhase;
+      delete window.__priorinetShowAllPhases;
+      delete window.__priorinetFitBounds;
+    };
+  }, [fitBounds]);
 
-      let currentMetadata = null;
-      let layoutBuffer = null;
-      let edgesBuffer = null;
+  useEffect(() => {
+      let cancelled = false;
 
-      ws.binaryType = 'arraybuffer';
-      ws.onopen = () => console.log('WebSocket connected');
+      function connect() {
+        if (cancelled) return;
+        const wsPort = import.meta.env.VITE_WS_PORT || '8765';
+        const ws = new WebSocket(`ws://localhost:${wsPort}/ws`);
+        wsRef.current = ws;
 
-      ws.onmessage = async (event) => {
-        if (typeof event.data === 'string') {
-          const metadata = JSON.parse(event.data);
-          console.log('Received metadata:', metadata);
-          currentMetadata = metadata;
-          timingsRef.current.backend_layout_time = metadata.backend_layout_time;
-          timingsRef.current.current_phase = metadata.phase;
-          if (metadata.phase_count) setTotalPhases(metadata.phase_count);
-          if (metadata.edge_opacity != null) edgeOpacityRef.current = metadata.edge_opacity;
-        } else {
-          if (!layoutBuffer) {
-            layoutBuffer = event.data;
-          } else if (!edgesBuffer) {
-            edgesBuffer = event.data;
-            processArrowData(layoutBuffer, edgesBuffer, currentMetadata);
-            layoutBuffer = null;
-            edgesBuffer = null;
-            currentMetadata = null;
+        let currentMetadata = null;
+        let layoutBuffer = null;
+        let edgesBuffer = null;
+
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => {};
+
+        ws.onmessage = async (event) => {
+          if (typeof event.data === 'string') {
+            const metadata = JSON.parse(event.data);
+            currentMetadata = metadata;
+            timingsRef.current.backend_layout_time = metadata.backend_layout_time;
+            timingsRef.current.current_phase = metadata.phase;
+            if (metadata.phase_count) { setTotalPhases(metadata.phase_count); window.__priorinetTotalPhases = metadata.phase_count; }
+            if (metadata.edge_opacity != null) edgeOpacityRef.current = metadata.edge_opacity;
+          } else {
+            if (!layoutBuffer) {
+              layoutBuffer = event.data;
+            } else if (!edgesBuffer) {
+              edgesBuffer = event.data;
+              processArrowData(layoutBuffer, edgesBuffer, currentMetadata);
+              layoutBuffer = null;
+              edgesBuffer = null;
+              currentMetadata = null;
+            }
           }
-        }
-      };
+        };
 
-      ws.onerror = (e) => console.error('WebSocket error:', e);
-      ws.onclose = () => console.log('WebSocket closed');
-      return () => ws.close();
+        ws.onerror = () => {};
+        ws.onclose = () => {
+          if (!cancelled && (window.__priorinetPhaseReady || 0) < (window.__priorinetTotalPhases || Infinity)) {
+            setTimeout(connect, 500);
+          }
+        };
+      }
+
+      connect();
+      return () => {
+        cancelled = true;
+        wsRef.current?.close();
+      };
     }, []);
 
     const processArrowData = (layoutBuffer, edgesBuffer, metadata) => {
@@ -114,16 +174,26 @@ const DeckGLBenchmark = () => {
           .map(f => f.name)
           .filter(name => !CORE_FIELDS.has(name));
 
+      const colNodeId    = layoutTable.getChild('node_id');
+      const colMass      = layoutTable.getChild('mass');
+      const colIsPrimary = layoutTable.getChild('is_primary');
+      const colTagged    = layoutTable.getChild('tagged');
+      const colReactive  = layoutTable.getChild('reactive');
+      const colMaxSpeed  = layoutTable.getChild('max_speed');
+      const colX         = layoutTable.getChild('x');
+      const colY         = layoutTable.getChild('y');
+      const extraCols    = extraFields.map(name => [name, layoutTable.getChild(name)]);
+
       for (let i = 0; i < layoutTable.numRows; i++) {
-          const nodeId   = String(layoutTable.getChild('node_id').get(i));
-          const nodeMass = layoutTable.getChild('mass')?.get(i) || 17;
+          const nodeId   = String(colNodeId.get(i));
+          const nodeMass = colMass?.get(i) || 17;
           const nodeSize = Math.max(5, nodeMass / 2);
-          const isPrimary = hasPrimary ? layoutTable.getChild('is_primary').get(i) : true;
+          const isPrimary = hasPrimary ? colIsPrimary.get(i) : true;
 
           const features = {};
-          for (const field of extraFields) {
-              const val = layoutTable.getChild(field)?.get(i);
-              if (val != null) features[field] = val;
+          for (const [name, col] of extraCols) {
+              const val = col?.get(i);
+              if (val != null) features[name] = val;
           }
 
           const node = {
@@ -131,11 +201,11 @@ const DeckGLBenchmark = () => {
               label: `node_${nodeId}`,
               mass: nodeMass,
               size: nodeSize,
-              tagged:    layoutTable.getChild('tagged')?.get(i),
-              reactive:  layoutTable.getChild('reactive')?.get(i),
-              max_speed: layoutTable.getChild('max_speed')?.get(i),
-              x: layoutTable.getChild('x').get(i),
-              y: layoutTable.getChild('y').get(i),
+              tagged:    colTagged?.get(i),
+              reactive:  colReactive?.get(i),
+              max_speed: colMaxSpeed?.get(i),
+              x: colX.get(i),
+              y: colY.get(i),
               isPrimary,
               phase,
               features,
@@ -157,16 +227,21 @@ const DeckGLBenchmark = () => {
       const startEdgePrep = Date.now();
 
       const edgesList = [];
-      for (let i = 0; i < edgesTable.numRows; i++) {
-          const sourceId = String(edgesTable.getChild('source_id').get(i));
-          const targetId = String(edgesTable.getChild('target_id').get(i));
+      const colSource    = edgesTable.getChild('source_id');
+      const colTarget    = edgesTable.getChild('target_id');
+      const colInfluence = hasInfluence ? edgesTable.getChild('influence') : null;
+      const colCategory  = hasCategory  ? edgesTable.getChild('category')  : null;
+      const accNodes     = accumulatedNodesRef.current;
 
-          if (accumulatedNodesRef.current.has(sourceId) &&
-              accumulatedNodesRef.current.has(targetId)) {
-              const source    = accumulatedNodesRef.current.get(sourceId);
-              const target    = accumulatedNodesRef.current.get(targetId);
-              const influence = hasInfluence ? edgesTable.getChild('influence').get(i) : 1;
-              const category  = hasCategory  ? edgesTable.getChild('category').get(i)  : 'black';
+      for (let i = 0; i < edgesTable.numRows; i++) {
+          const sourceId = String(colSource.get(i));
+          const targetId = String(colTarget.get(i));
+
+          const source = accNodes.get(sourceId);
+          const target = accNodes.get(targetId);
+          if (source !== undefined && target !== undefined) {
+              const influence = colInfluence ? colInfluence.get(i) : 1;
+              const category  = colCategory  ? colCategory.get(i)  : 'black';
               const width     = 1 + (Math.min(Math.abs(influence), 8) / 8) * 3;
 
               edgesList.push({
@@ -185,12 +260,19 @@ const DeckGLBenchmark = () => {
 
       const edgePreparation = Date.now() - startEdgePrep;
 
-      console.log(`Phase ${phase}: ${nodes.length} total nodes, ${primaryNodes.size} primary`);
-      console.log(`Phase ${phase}: ${edgesList.length} new edges, ${accumulatedEdgesRef.current.length} total`);
 
       setGraphData({ nodes, edges: accumulatedEdgesRef.current });
       setCurrentPhase(phase);
       setLoading(false);
+
+      if (SCREENSHOT_MODE) {
+        const ready = (window.__priorinetPhaseReady || 0) + 1;
+        window.__priorinetPhaseReady = ready;
+        if (ready >= window.__priorinetTotalPhases) {
+          fitBounds();
+        }
+        window.dispatchEvent(new CustomEvent('priorinet:phase_ready', { detail: { phase } }));
+      }
 
       const totalTime =
           metadata.backend_layout_time + arrowParsing + dataConversion + edgePreparation;
@@ -209,7 +291,6 @@ const DeckGLBenchmark = () => {
 
       setBenchmarks(prev => ({ ...prev, [`phase${phase}`]: phaseData }));
 
-      console.log(`Phase ${phase} Total Time: ${totalTime}ms`);
 
       if (wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({
@@ -574,13 +655,14 @@ const DeckGLBenchmark = () => {
       )}
       <DeckGL
         views={new OrthographicView()}
-        initialViewState={{ target: [0, 0, 0], zoom: 0 }}
+        viewState={viewState}
+        onViewStateChange={({ viewState: vs }) => setViewState(vs)}
         controller={{ dragPan: true, dragRotate: true, doubleClickZoom: true, touchRotate: true }}
         layers={layers}
         style={{ background: '#1a1a2e' }}
       />
-      {!loading && renderBenchmarkPanel()}
-      {!loading && renderNodePanel()}
+      {!loading && !SCREENSHOT_MODE && renderBenchmarkPanel()}
+      {!loading && !SCREENSHOT_MODE && renderNodePanel()}
     </div>
   );
 };
