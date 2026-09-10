@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+*.so
+
+# Node
+node_modules/
+dist/
+
+# Datasets — regenerable and multi-GB, kept out of git.
+# The activsg70k pair is the exception: it is small and the README's example
+# command depends on it.
+# git never descends into an excluded directory, so exclude data/'s *contents*
+# rather than data/ itself, otherwise the negations below can never match.
+data/*
+!data/activsg70k_nodes.csv
+!data/activsg70k_edges.csv
+*.tar.gz
+
+# Profiler output
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+cufile.log
+
+# Generated workbooks (make_excel.py / make_excel_metrics.py rebuild these
+# from results/*.json)
+*.xlsx

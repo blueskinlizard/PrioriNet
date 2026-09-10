@@ -1,0 +1,40 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+.env
+
+# Vite serves dataset_2 from public/; these are symlinks to the single copy at
+# the repo root, recreated by setup.sh rather than committed.
+public/dataset_2
+GraphWaGu/public/dataset_2
+
+# Upstream GraphWaGu sample graphs (~53MB). Not used by our benchmarks, which
+# run on dataset_2. Fetch from github.com/harp-lab/GraphWaGu if needed.
+GraphWaGu/public/*.mtx.json
+GraphWaGu/public/sf_ba6000.json
+dataset_2/
+results/
+results/
+/README.md

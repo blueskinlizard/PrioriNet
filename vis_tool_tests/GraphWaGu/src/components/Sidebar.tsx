@@ -1,0 +1,501 @@
+import React, { Fragment } from 'react';
+import { Form, Button } from "react-bootstrap";
+import Collapsible from 'react-collapsible';
+import Select from 'react-select';
+import Papa from 'papaparse';
+
+const basePath = import.meta.env.BASE_URL;
+
+async function getJson(fileName: string) {
+  const url = new URL(basePath + fileName, location.href);
+  const response = await fetch(url);
+  return response.json();
+}
+
+const dataset_list = ['sf_ba6000', 'fe_4elt2.mtx', 'pkustk02.mtx', 'pkustk01.mtx', 'finance256.mtx', 'benchmark_dataset'];
+
+const datasets: Record<string, () => Promise<any>> = {
+  'sf_ba6000': () => getJson('sf_ba6000.json'),
+  'fe_4elt2.mtx': () => getJson('fe_4elt2.mtx.json'),
+  'pkustk02.mtx': () => getJson('pkustk02.mtx.json'),
+  'pkustk01.mtx': () => getJson('pkustk01.mtx.json'),
+  'finance256.mtx': () => getJson('finance256.mtx.json'),
+}
+
+type SidebarProps = {
+  setNodeEdgeData: (nodeData: Array<number>, edgeData: Array<number>, sourceEdges: Array<number>, targetEdges: Array<number>) => void,
+  setCoolingFactor: (value: number) => void,
+  setIdealLength: (value: number) => void,
+  setTheta: (value: number) => void,
+  setEnergy: (value: number) => void,
+  setIterationCount: (value: number) => void,
+  toggleNodeLayer: () => void,
+  toggleEdgeLayer: () => void,
+  runForceDirected: () => void,
+  stopForceDirected: () => void,
+  takeScreenshot: () => void,
+  setBenchmarks: (benchmarks: any) => void,
+}
+
+type SidebarState = {
+  nodeData: Array<number>,
+  edgeData: Array<number>,
+  sourceEdges: Array<number>,
+  targetEdges: Array<number>,
+  adjacencyMatrix: Array<Array<number>>,
+  edgeLimit: number,
+  selectedDataset: string | null,
+}
+
+type edge = {
+  source: number,
+  target: number
+}
+
+type Graph = {
+  nodes: Array<any>,
+  edges: Array<edge>
+}
+
+class Sidebar extends React.Component<SidebarProps, SidebarState> {
+  private timingsRef: any = {};
+  private startTimeRef: number = 0;
+
+  constructor(props: SidebarProps | Readonly<SidebarProps>) {
+    super(props);
+    this.state = {
+      nodeData: [], 
+      edgeData: [], 
+      sourceEdges: [], 
+      targetEdges: [],
+      adjacencyMatrix: [],
+      edgeLimit: 4000,
+      selectedDataset: null
+    };
+
+    this.handleSubmit = this.handleSubmit.bind(this);
+    this.readJson = this.readJson.bind(this);
+    this.chooseDataset = this.chooseDataset.bind(this);
+    this.loadBenchmarkDataset = this.loadBenchmarkDataset.bind(this);
+  }
+
+  handleSubmit(event: { preventDefault: () => void; }) {
+    event.preventDefault();
+    
+    if (this.state.selectedDataset) {
+      this.loadSelectedDataset();
+    } else {
+      this.props.setNodeEdgeData(this.state.nodeData, this.state.edgeData, this.state.sourceEdges, this.state.targetEdges);
+    }
+  }
+  
+  async loadSelectedDataset() {
+    const dataset = this.state.selectedDataset;
+    if (!dataset) return;
+    
+    if (dataset === 'benchmark_dataset') {
+      await this.loadBenchmarkDataset();
+    } else {
+      const graph = (await datasets[dataset as keyof typeof datasets]()) as unknown as Graph;
+      this.loadGraph(graph);
+    }
+    
+    setTimeout(() => {
+      this.props.setNodeEdgeData(
+        this.state.nodeData, 
+        this.state.edgeData, 
+        this.state.sourceEdges, 
+        this.state.targetEdges
+      );
+    }, 0);
+  }
+
+  loadGraph(graph: Graph) {
+    const nodeData: Array<number> = [];
+    const edgeData: Array<number> = [];
+    const sourceEdges: Array<number> = [];
+    const targetEdges: Array<number> = [];
+
+    for (let i = 0; i < graph.nodes.length; i++) {
+      if (graph.nodes[i].x) {
+        nodeData.push(0.0, graph.nodes[i].x, graph.nodes[i].y, 1.0);
+      } else {
+        nodeData.push(
+          0.0, 
+          Math.random() * Math.max(1, (graph.nodes.length / 100000)),
+          Math.random() * Math.max(1, (graph.nodes.length / 100000)),
+          1.0
+        );
+      }
+    }
+    
+    for (let i = 0; i < graph.edges.length; i++) {
+      const source = graph.edges[i].source;
+      const target = graph.edges[i].target;
+      edgeData.push(source, target);
+    }
+    
+    graph.edges.sort(function (a, b) { 
+      return (a.source > b.source) ? 1 : ((b.source > a.source) ? -1 : 0); 
+    });
+    
+    for (let i = 0; i < graph.edges.length; i++) {
+      const source = graph.edges[i].source;
+      const target = graph.edges[i].target;
+      sourceEdges.push(source, target);
+    }
+    
+    graph.edges.sort(function (a, b) { 
+      return (a.target > b.target) ? 1 : ((b.target > a.target) ? -1 : 0); 
+    });
+    
+    for (let i = 0; i < graph.edges.length; i++) {
+      const source = graph.edges[i].source;
+      const target = graph.edges[i].target;
+      targetEdges.push(source, target);
+    }
+    
+    this.setState({ 
+      nodeData: nodeData, 
+      edgeData: edgeData, 
+      sourceEdges: sourceEdges, 
+      targetEdges: targetEdges 
+    });
+  }
+
+  async loadBenchmarkDataset() {
+    this.startTimeRef = Date.now();
+    this.timingsRef = {};
+
+    const startEdgeParse = Date.now();
+    const edgesList: Array<edge> = [];
+    const neededNodeIds = new Set<string>();
+
+    await new Promise((resolve) => {
+      Papa.parse(basePath + 'dataset_2/dataset_edges.csv', {
+        download: true,
+        header: true,
+        dynamicTyping: true,
+        step: (row) => {
+          if (edgesList.length >= this.state.edgeLimit) return;
+          
+          const row_data = row.data as any;
+          const sourceId = parseInt(row_data.source_id);
+          const targetId = parseInt(row_data.target_id);
+          
+          edgesList.push({
+            source: sourceId,
+            target: targetId
+          });
+          
+          neededNodeIds.add(String(sourceId));
+          neededNodeIds.add(String(targetId));
+        },
+        complete: () => {
+          resolve(null);
+        }
+      });
+    });
+    
+    this.timingsRef.edge_parsing = Date.now() - startEdgeParse;
+    console.log(`Edge Parsing: ${this.timingsRef.edge_parsing}ms`);
+
+    const startNodeParse = Date.now();
+    const nodeMap = new Map<string, any>();
+
+    await new Promise((resolve) => {
+      Papa.parse(basePath + 'dataset_2/dataset_nodes.csv', {
+        download: true,
+        header: true,
+        dynamicTyping: true,
+        step: (row, parser) => {
+          const row_data = row.data as any;
+          const nodeId = String(row_data.node_id);
+          
+          if (neededNodeIds.has(nodeId)) {
+            nodeMap.set(nodeId, {
+              id: parseInt(nodeId),
+              label: `node_${row_data.node_id}`
+            });
+          }
+          
+          if (nodeMap.size === neededNodeIds.size) {
+            console.log(`Aborting after finding all ${nodeMap.size} nodes`);
+            parser.abort();
+          }
+        },
+        complete: () => {
+          resolve(null);
+        }
+      });
+    });
+
+    const nodes = Array.from(nodeMap.values());
+    
+    this.timingsRef.node_parsing = Date.now() - startNodeParse;
+    console.log(`Node Parsing: ${this.timingsRef.node_parsing}ms`);
+
+    const startTransform = Date.now();
+    
+    const filteredEdges = edgesList.filter(edge => 
+      nodeMap.has(String(edge.source)) && nodeMap.has(String(edge.target))
+    );
+    
+    this.timingsRef.data_transformation = Date.now() - startTransform;
+    console.log(`Data Transformation: ${this.timingsRef.data_transformation}ms`);
+
+    const startGraphPrep = Date.now();
+    
+    const graph: Graph = {
+      nodes: nodes,
+      edges: filteredEdges
+    };
+    
+    this.timingsRef.graph_preparation = Date.now() - startGraphPrep;
+    console.log(`Graph Preparation: ${this.timingsRef.graph_preparation}ms`);
+
+    this.loadGraph(graph);
+    
+    this.timingsRef.total_time = Date.now() - this.startTimeRef;
+    console.log(`Total Time: ${this.timingsRef.total_time}ms`);
+    
+    this.props.setBenchmarks({
+      ...this.timingsRef,
+      node_count: nodes.length,
+      edge_count: filteredEdges.length
+    });
+  }
+
+  async readJson(event: React.ChangeEvent<HTMLInputElement>) {
+    const files: FileList = event.target.files!;
+    const file = files[0];
+    
+    if (file.type == "application/xml") {
+      const nodes: Array<any> = [];
+      const edges: Array<any> = [];
+      let partialLine = '';
+      let headerProcessed = false;
+      let i = 0;
+  
+      try {
+        const stream = file.stream();
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+  
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+  
+          const text = partialLine + decoder.decode(value, { stream: true });
+          const lines = text.split('\n');
+          partialLine = lines.pop() || '';
+  
+          for (const line of lines) {
+            const trimmedLine = line.trim();
+            
+            if (!headerProcessed) {
+              if (!trimmedLine.startsWith('%')) {
+                const [rows, cols] = trimmedLine.split(/\s+/).map(Number);
+                const numNodes = Math.max(rows, cols);
+                const chunkSize = 100000;
+                for (let j = 0; j < numNodes; j += chunkSize) {
+                  const end = Math.min(j + chunkSize, numNodes);
+                  nodes.push(...Array.from({ length: end - j }, (_, index) => ({
+                    id: j + index,
+                    label: (j + index).toString()
+                  })));
+                }
+                
+                headerProcessed = true;
+                console.log(`Created ${nodes.length} nodes`);
+              }
+            } else if (trimmedLine) {
+              i++;
+              const values = trimmedLine.split(/\s+/);
+              const row = parseInt(values[0]) - 1;
+              const col = parseInt(values[1]) - 1;
+              
+              edges.push({
+                source: row,
+                target: col
+              });
+  
+              if (i % 1000000 === 0) {
+                console.log(`Processed ${i} edges`);
+              }
+            }
+          }
+        }
+  
+        if (partialLine.trim()) {
+          const values = partialLine.trim().split(/\s+/);
+          const row = parseInt(values[0]) - 1;
+          const col = parseInt(values[1]) - 1;
+          edges.push({
+            source: row,
+            target: col
+          });
+        }
+  
+        this.loadGraph({ nodes, edges } as Graph);
+  
+      } catch (error) {
+        console.error('Error processing file:', error);
+      }
+    } else {
+      const jsonReader = new FileReader();
+      jsonReader.onload = () => {
+        this.loadGraph(JSON.parse(jsonReader.result as string) as Graph);
+      };
+      jsonReader.readAsText(files[0]);
+    }
+  }
+
+  async chooseDataset(dataset: keyof typeof datasets | 'benchmark_dataset') {
+    this.setState({ selectedDataset: dataset });
+  }
+
+  render() {
+    return (
+      <div className="sidebar">
+        <Fragment>
+          <Form style={{ color: 'white' }} onSubmit={this.handleSubmit}>
+            <Form.Group controlId="formFile" className="mt-3 mb-3">
+              <Form.Label>Choose from list of datasets...</Form.Label>
+              <Select
+                className='black' 
+                placeholder="Choose dataset..." 
+                onChange={(e) => this.chooseDataset(e!.value as any)} 
+                options={dataset_list.map((cm) => { 
+                  return { "label": cm, "value": cm } 
+                })}
+              />
+              
+              {this.state.selectedDataset === 'benchmark_dataset' && (
+                <>
+                  <Form.Label className="mt-3">Edge Limit for Benchmark Dataset:</Form.Label>
+                  <Form.Control
+                    type="number"
+                    value={this.state.edgeLimit}
+                    min={1000}
+                    max={50000}
+                    step={1000}
+                    onChange={(e) => this.setState({ edgeLimit: parseInt(e.target.value) })}
+                  />
+                </>
+              )}
+              
+              <Form.Label className="mt-3">Choose your own JSON file...</Form.Label>
+              <Form.Control 
+                className="form-control" 
+                type="file" 
+                multiple 
+                onChange={(e) => { this.readJson(e as React.ChangeEvent<HTMLInputElement>) }} 
+              />
+              <Button className="mt-2" type="submit" variant="secondary" value="Submit">
+                Submit
+              </Button>
+            </Form.Group>
+            
+            <Collapsible trigger="Layers" open={true}>
+              <Form.Check 
+                defaultChecked={true} 
+                onClick={() => this.props.toggleNodeLayer()} 
+                type="checkbox" 
+                label="Node Layer" 
+              />
+              <Form.Check 
+                defaultChecked={true} 
+                onClick={() => this.props.toggleEdgeLayer()} 
+                type="checkbox" 
+                label="Edge Layer" 
+              />
+            </Collapsible>
+            
+            <Collapsible trigger="Force Directed Options" open={true}>
+              <div className="d-flex align-items-center mb-2">
+                <Form.Label className="mb-0 me-2" style={{ width: '120px' }}>Ideal Length:</Form.Label>
+                <Form.Control
+                  type="number"
+                  defaultValue={0.01}
+                  min={0.0001}
+                  max={0.05}
+                  step={0.0001}
+                  onChange={(e) => this.props.setIdealLength(parseFloat(e.target.value))}
+                />
+              </div>
+
+              <div className="d-flex align-items-center mb-2">
+                <Form.Label className="mb-0 me-2" style={{ width: '120px' }}>Cooling Factor:</Form.Label>
+                <Form.Control
+                  type="number"
+                  defaultValue={0.985}
+                  min={0.85}
+                  max={0.999}
+                  step={0.001}
+                  onChange={(e) => this.props.setCoolingFactor(parseFloat(e.target.value))}
+                />
+              </div>
+
+              <div className="d-flex align-items-center mb-2">
+                <Form.Label className="mb-0 me-2" style={{ width: '120px' }}>Theta:</Form.Label>
+                <Form.Control
+                  type="number"
+                  defaultValue={1.2}
+                  min={0.5}
+                  max={32.0}
+                  step={0.1}
+                  onChange={(e) => this.props.setTheta(parseFloat(e.target.value))}
+                />
+              </div>
+
+              <div className="d-flex align-items-center mb-2">
+                <Form.Label className="mb-0 me-2" style={{ width: '120px' }}>Energy:</Form.Label>
+                <Form.Control
+                  type="number"
+                  defaultValue={0.1}
+                  min={0.01}
+                  max={2.0}
+                  step={0.01}
+                  onChange={(e) => this.props.setEnergy(parseFloat(e.target.value))}
+                />
+              </div>
+
+              <div className="d-flex align-items-center mb-2">
+                <Form.Label className="mb-0 me-2" style={{ width: '120px' }}>Iteration Count:</Form.Label>
+                <Form.Control
+                  type="number"
+                  defaultValue={1000}
+                  min={100}
+                  max={10000}
+                  step={100}
+                  onChange={(e) => this.props.setIterationCount(parseFloat(e.target.value))}
+                />
+              </div>
+            </Collapsible>
+            <br />
+            <Button 
+              className="me-2" 
+              onClick={() => this.props.runForceDirected()}
+            >
+              Run Force Directed Layout (Must Submit First!)
+            </Button>
+            <Button 
+              variant="danger" 
+              onClick={() => this.props.stopForceDirected()}
+            >
+              Stop
+            </Button>
+            <Button 
+              onClick={() => this.props.takeScreenshot()}
+            >
+              Take Screenshot
+            </Button>
+          </Form>
+        </Fragment>
+      </div>
+    );
+  }
+}
+
+export default Sidebar;
