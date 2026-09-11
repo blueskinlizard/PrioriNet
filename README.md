@@ -61,6 +61,8 @@ metrics/metric_kernels/
 
 greedy/              metric optimiser for the metric-validity section
 frontend/            deck.gl renderer, Vite, with capture.mjs for automated screenshots
+vis_tool_tests/      benchmarks of existing web graph-vis tools (Reagraph, deck.gl,
+                     Cosmos GL, Stardust, PyGraphistry, GraphWaGu) for comparison
 ```
 
 ## Priority metrics
