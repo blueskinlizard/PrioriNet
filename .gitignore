@@ -28,3 +28,4 @@ cufile.log
 # Generated workbooks (make_excel.py / make_excel_metrics.py rebuild these
 # from results/*.json)
 *.xlsx
+backend/
