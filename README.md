@@ -8,8 +8,8 @@ cuGraph's ForceAtlas2 one phase at a time. Each phase streams to the frontend as
 soon as it's ready. On a 2.5M-node graph the first fifth appears in 10.7s, where
 plain FA2 takes 49.9s to show anything.
 
+<img width="1920" height="1080" alt="dataset8_pca_sequential_graph-only_2-phase_fix=both" src="https://github.com/user-attachments/assets/1d594247-c262-40bb-a899-51561656f625" />
 
-<img width="1920" height="1080" alt="dataset8_pca_sequential_graph-only_2-phase_fix=both" src="https://github.com/user-attachments/assets/7d5f0d2d-f156-4e06-a3e0-2cf9a93eba6e" />
 
 ## Requirements
 
